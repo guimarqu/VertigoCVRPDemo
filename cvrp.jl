@@ -121,8 +121,8 @@ function CG.optimize_pricing_problem!(
     # Only the exact stage proves optimality: with no route below θ, θ is a valid lower bound
     # and otherwise the best route is the optimum. A heuristic stage gives columns, no bound.
     best = isempty(paths) ? θ : minimum(path -> path.reduced_cost, paths)
-    # Vertigo adds fk and the convexity duals itself: both bounds are the route's value
-    # without them (Vertigo.jl#104).
+    # Vertigo adds fk and the convexity duals itself: both bounds and every column carry the
+    # route's value without them (Vertigo.jl#104).
     sp_obj = best - fk + ν
     sp_bound = exact ? sp_obj : -Inf
     columns = CG.PricingPrimalSolution[]
@@ -132,9 +132,9 @@ function CG.optimize_pricing_problem!(
             v = p.arc_vars[a]
             counts[v] = get(counts, v, 0.0) + 1.0
         end
-        rc = path.reduced_cost
-        sol = Vertigo.Reformulation._SpSolution(sp_id, rc, [(v, c) for (v, c) in counts])
-        push!(columns, CG.PricingPrimalSolution(sp_id, sol, true))
+        value = path.reduced_cost - fk + ν
+        sol = Vertigo.Reformulation._SpSolution(sp_id, value, [(v, c) for (v, c) in counts])
+        push!(columns, CG.PricingPrimalSolution(sp_id, sol))
     end
     return CG.PricingSolution(false, false, sp_obj, sp_bound, columns)
 end
