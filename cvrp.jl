@@ -148,17 +148,18 @@ function ng_neighbors(inst::CVRPInstance, v::Int, ng::Int)
 end
 
 """
-    merge_edge_variables!(decomp, sp_id, arcs, arc_vars, x, sink)
+    merge_edge_variables!(decomp, sp_id, arcs, arc_vars, arc_x, sink)
 
 Edge branching (Costa et al. 2019, 3.3.1): the instance is undirected, so the flow of the edge
 {i, j} is x_ij + x_ji. Vertigo branches on original variables and sums the subproblem variables
 mapped to the same one, so both directions of an edge are mapped to the original variable of
 the arc (min, max); the sink counts as the depot. The branching constraint, the dual added to
-the arc costs and the projection of the master solution then all concern the edge.
+the arc costs and the projection of the master solution then all concern the edge. `arc_x`
+maps an arc to its original variable.
 
 Vertigo has no API for this yet (Vertigo.jl#105): this writes into its mapping.
 """
-function merge_edge_variables!(decomp, sp_id, arcs, arc_vars, x, sink)
+function merge_edge_variables!(decomp, sp_id, arcs, arc_vars, arc_x, sink)
     inverse = decomp.mapping.inverse
     node(v) = v == sink ? 1 : v
     for (a, sp_var) in zip(arcs, arc_vars)
@@ -166,7 +167,7 @@ function merge_edge_variables!(decomp, sp_id, arcs, arc_vars, x, sink)
         # The arc of the edge that goes from the lower to the higher vertex (or out of the depot).
         canonical = u < v ? a : (a[2] == sink ? (1, a[1]) : (a[2], a[1]))
         canonical == a && continue
-        inverse[(sp_id, sp_var)] = x[canonical...]
+        inverse[(sp_id, sp_var)] = arc_x[canonical]
     end
     return nothing
 end
@@ -209,23 +210,25 @@ function build_cvrp_model(
         push!(inn[j], i)
     end
 
+    # K stands for the identical vehicles: its one element is K itself, and the model
+    # describes one representative vehicle, used 0 to `fleet` times.
+    K = identical(:vehicles, inst.fleet)
     model = Model(HiGHS.Optimizer)
     set_silent(model)
-    @variable(model, x[i in 1:sink, j in 1:sink; (i, j) in arcs], Bin)
+    @variable(model, x[k in K, i in 1:sink, j in 1:sink; (i, j) in arcs], Bin)
     # Constraints are indexed 1:n (customer c is vertex c + 1).
-    @constraint(model, cover[c in 1:n], sum(x[j, c+1] for j in inn[c+1]) == 1)
-    @constraint(model, flow[c in 1:n], sum(x[j, c+1] for j in inn[c+1]) == sum(x[c+1, j] for j in out[c+1]))
-    @objective(model, Min, sum(cost(a) * x[a...] for a in arcs))
+    @constraint(model, cover[c in 1:n], sum(x[k, j, c+1] for k in K, j in inn[c+1]) == 1)
+    @constraint(model, flow[k in K, c in 1:n],
+        sum(x[k, j, c+1] for j in inn[c+1]) == sum(x[k, c+1, j] for j in out[c+1]))
+    @objective(model, Min, sum(cost(a) * x[k, a...] for k in K, a in arcs))
 
     progress("JuMP model built")
     decomp, sp_map = @dantzig_wolfe model begin
-        x[_, _] => subproblem(1)
-        flow[_] => subproblem(1)
+        x[k, _, _] => subproblem(k)
+        flow[k, _] => subproblem(k)
         cover[_] => master()
     end
-    sp_id = sp_map[1]
-    # Vertigo fixes every subproblem to 1 <= sum(lambda) <= 1 (Vertigo.jl#84).
-    set_route_bounds!(decomp, sp_id, 0.0, Float64(inst.fleet))
+    sp_id = sp_map[K]
 
     progress("Dantzig-Wolfe decomposition done")
     # Pricing graph: load is the single main resource, in [0, capacity] everywhere.
@@ -239,25 +242,14 @@ function build_cvrp_model(
     )
 
     progress("bucket graph built")
-    arc_vars = [Vertigo.Reformulation.mapped_subproblem_var(decomp, x[a...])[2] for a in arcs]
-    edge_branching && merge_edge_variables!(decomp, sp_id, arcs, arc_vars, x, sink)
+    arc_x = Dict(a => x[K, a...] for a in arcs)
+    arc_vars = [Vertigo.Reformulation.mapped_subproblem_var(decomp, arc_x[a])[2] for a in arcs]
+    edge_branching && merge_edge_variables!(decomp, sp_id, arcs, arc_vars, arc_x, sink)
     pricer = CVRPPricer(solver, arc_vars, findall(a -> a[1] == 1, arcs), theta)
     pricer.totals[:n_verts] = sink
     pricer.totals[:n_arcs] = length(arcs)
     sp_models(decomp)[sp_id] = pricer
     return decomp, CVRPCutGraph(inst, arcs, decomp, sp_id, arc_vars, sink)
-end
-
-# Overwrites the convexity bounds of `sp_id` in the master and in the decomposition,
-# through Vertigo internals, until Vertigo.jl#84 lets the DML set them.
-function set_route_bounds!(decomp, sp_id, lb, ub)
-    m = master_model(decomp)
-    with_typed_ci(ci -> MOI.set(m, MOI.ConstraintSet(), ci, MOI.GreaterThan(lb)), decomp.convexity_lb[sp_id])
-    with_typed_ci(ci -> MOI.set(m, MOI.ConstraintSet(), ci, MOI.LessThan(ub)), decomp.convexity_ub[sp_id])
-    old = decomp.subproblems[sp_id]
-    decomp.subproblems[sp_id] = Vertigo.Reformulation.SubproblemData(
-        old.variables, old.original_costs, old.coupling_coeffs, old.fixed_cost, lb, ub)
-    return nothing
 end
 
 # ── Node selection ────────────────────────────────────────────────────────────
