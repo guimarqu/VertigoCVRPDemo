@@ -18,8 +18,7 @@ through a small C shim.
 
 - Julia 1.11 or later.
 - A C++23 compiler (Clang 18 or later, GCC 14 or later), and git.
-- A checkout of Vertigo.jl next to this one, in `../Vertigo`, with `identical`
-  (Vertigo.jl#156; until it is merged, on `feat/dml-identical-blocks`).
+- A checkout of Vertigo.jl next to this one, in `../Vertigo`, on `main`.
   `Project.toml` points at it by path.
 
 ## Setup
