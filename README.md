@@ -7,8 +7,8 @@ graph labeling algorithm of
 through a small C shim.
 
 - The model is an arc-flow CVRP decomposed with Dantzig-Wolfe. The master covers
-  each customer once. One subproblem stands for the identical vehicles: a column is
-  a route, used 0 to `fleet` times.
+  each customer once. One subproblem stands for the identical vehicles,
+  `identical(:vehicles, fleet)`: a column is a route, used 0 to `fleet` times.
 - Pricing runs the bucket graph, with load as the main resource and optional
   ng-routes.
 - Cuts are optional: rounded capacity cuts, and k-path cuts in their robust form
@@ -18,8 +18,8 @@ through a small C shim.
 
 - Julia 1.11 or later.
 - A C++23 compiler (Clang 18 or later, GCC 14 or later), and git.
-- A checkout of Vertigo.jl next to this one, in `../Vertigo`. `Project.toml` points
-  at it by path.
+- A checkout of Vertigo.jl next to this one, in `../Vertigo`, on `main`.
+  `Project.toml` points at it by path.
 
 ## Setup
 
@@ -59,7 +59,7 @@ These are for A-n32-k5, whose optimum is 784 (CVRPLIB). The settings are
 | Cuts | Root bound | Result |
 |---|---|---|
 | none | 758.0 | not solved in 300 s; gap 3.7% at best |
-| capacity + k-path | 783.2 | optimal 784 in 11 nodes, 20 to 28 s |
+| capacity + k-path | 781.7 | optimal 784 in 9 to 21 nodes, 14 to 22 s |
 
 No k-path cut is found on A-n32-k5. The demands there are small compared with the
 capacity, so the bin-packing number of a set never exceeds `⌈q(S)/Q⌉`.
@@ -78,8 +78,6 @@ julia --project=. tools/reference.jl instances/A-n32-k5.vrp 12 2   # LP 410.5, I
 
 | What | Why | Tracked in |
 |---|---|---|
-| `set_route_bounds!` overwrites the convexity bounds after the decomposition | Vertigo fixes every subproblem to exactly one column | Vertigo.jl#84 |
-| The pricer returns the route value without `fk` and the convexity duals as its dual bound | Vertigo adds them itself; the reduced cost there gives an invalid bound and wrong optima | Vertigo.jl#104 |
 | `merge_edge_variables!` writes into Vertigo's variable mapping | Vertigo has no API to map several subproblem variables to one original variable | Vertigo.jl#105 |
 | HiGHS is pinned to 1.24 | With HiGHS.jl 1.27.0 (HiGHS_jll 1.16.0), the restricted-master MIP reports a wrong objective value. Vertigo takes it as the incumbent value and closes the tree on a false optimum. | #1, ERGO-Code/HiGHS#3642 |
 | Decomposing large instances is slow | AffExpr terms are splatted in the DML | Vertigo.jl#99 |
