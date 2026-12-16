@@ -10,7 +10,9 @@ through a small C shim.
   each customer once. One subproblem stands for the identical vehicles,
   `identical(:vehicles, fleet)`: a column is a route, used 0 to `fleet` times.
 - Pricing runs the bucket graph, with load as the main resource and optional
-  ng-routes.
+  ng-routes. `set_pricer!` puts `price_routes` in place of the subproblem. The
+  setup variable `y` carries the convexity duals, so the cost of a path is the
+  reduced cost of its column.
 - Cuts are optional: rounded capacity cuts, and k-path cuts in their robust form
   (`cuts.jl`).
 

@@ -7,8 +7,6 @@ import MathOptInterface as MOI
 include("bgspprc_c.jl")
 include("cuts.jl")
 
-const CG = Vertigo.ColGen
-
 # Phase markers with time since start, flushed so a long set-up shows where it is.
 const T_START = time()
 const QUIET = Ref(false)   # --csv: nothing but the CSV on stdout
@@ -56,22 +54,13 @@ end
 
 # ── Pricing oracle ────────────────────────────────────────────────────────────
 
-# Stands in for the MOI model of the pricing subproblem: Vertigo writes reduced
-# arc costs into it, pricing runs the bucket graph labeling algorithm.
-mutable struct CVRPPricer
+# What pricing needs: the bucket graph, and the statistics it collects.
+struct RoutePricer
     solver::BGSPPRCC.Solver
-    arc_vars::Vector{MOI.VariableIndex}   # arc_vars[a]: subproblem variable of arc a
-    arc_of::Dict{MOI.VariableIndex,Int}
-    arc_cost::Vector{Float64}             # current reduced cost of every arc
     depot_arcs::Vector{Int}               # arcs leaving the source: every route uses exactly one
     threshold::Float64                    # pricing threshold θ of the solver (--theta)
     totals::Dict{Symbol,Float64}          # solver statistics summed over all pricing calls
 end
-
-CVRPPricer(solver, arc_vars, depot_arcs, threshold) = CVRPPricer(
-    solver, arc_vars, Dict(v => a for (a, v) in enumerate(arc_vars)), zeros(length(arc_vars)),
-    depot_arcs, threshold, Dict{Symbol,Float64}()
-)
 
 # Counters add up over the calls; sizes are those of the last call.
 const LAST_STATS = (:n_buckets, :n_fixed_buckets, :label_state_bytes, :eliminated_bucket_arcs)
@@ -86,57 +75,36 @@ function accumulate!(totals, st::BGSPPRCC.Stats, n_paths)
     return totals
 end
 
-function MOI.modify(
-    p::CVRPPricer, ::MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}},
-    change::MOI.ScalarCoefficientChange{Float64}
-)
-    p.arc_cost[p.arc_of[change.variable]] = change.new_coefficient
-    return nothing
-end
+"""
+    price_routes(pricer, query) -> OracleAnswer
 
-function CG.get_pricing_subprob_optimizer(::CG.ExactStage, sp::CG.PricingSubproblem{<:CVRPPricer})
-    return CG.moi_pricing_sp(sp)
-end
-
-function CG.optimize_pricing_problem!(
-    ws::CG.ColGenWorkspace, sp_id, ::CG.PricingSubproblem, p::CVRPPricer,
-    mast_dual_sol, _stab_changes_mast_dual_sol
-)
+Run the bucket graph labeling on the reduced costs of the arcs, followed by the one of `y`.
+"""
+function price_routes(pricer::RoutePricer, query::OracleQuery)
     # Vertigo logs with plain `println`; stdout is block-buffered unless it is a terminal,
     # so without this the iteration log only shows up once the run ends.
     flush(stdout)
-    decomp = ws.decomp
-    ν = CG._get_convexity_dual(mast_dual_sol, convexity_lb_pairs(decomp), sp_id) +
-        CG._get_convexity_dual(mast_dual_sol, convexity_ub_pairs(decomp), sp_id)
-    fk = subproblem_fixed_cost(decomp, sp_id)
 
-    # The fixed cost and the convexity dual are paid once per route, on its departure from the
-    # depot, so that the cost of a path is the reduced cost of its column and θ applies as is.
-    arc_cost = copy(p.arc_cost)
-    arc_cost[p.depot_arcs] .+= fk - ν
-    θ = p.threshold
-    paths, exact = BGSPPRCC.solve!(p.solver, arc_cost, θ)
-    accumulate!(p.totals, BGSPPRCC.stats(p.solver), length(paths))
+    # The cost of `y` is paid once per route, on its departure from the depot. It holds the
+    # convexity duals, so the cost of a path is the reduced cost of its column and θ applies as is.
+    arc_cost = query.costs[1:end-1]
+    arc_cost[pricer.depot_arcs] .+= query.costs[end]
+    θ = pricer.threshold
+    paths, exact = BGSPPRCC.solve!(pricer.solver, arc_cost, θ)
+    accumulate!(pricer.totals, BGSPPRCC.stats(pricer.solver), length(paths))
 
+    solutions = map(paths) do path
+        values = zeros(length(query.costs))
+        for a in path.arcs
+            values[a] += 1.0    # an ng-route can use an arc twice
+        end
+        values[end] = 1.0
+        return values
+    end
     # Only the exact stage proves optimality: with no route below θ, θ is a valid lower bound
     # and otherwise the best route is the optimum. A heuristic stage gives columns, no bound.
-    best = isempty(paths) ? θ : minimum(path -> path.reduced_cost, paths)
-    # Vertigo adds fk and the convexity duals itself: both bounds and every column carry the
-    # route's value without them (Vertigo.jl#104).
-    sp_obj = best - fk + ν
-    sp_bound = exact ? sp_obj : -Inf
-    columns = CG.PricingPrimalSolution[]
-    for path in paths
-        counts = Dict{MOI.VariableIndex,Float64}()
-        for a in path.arcs
-            v = p.arc_vars[a]
-            counts[v] = get(counts, v, 0.0) + 1.0
-        end
-        value = path.reduced_cost - fk + ν
-        sol = Vertigo.Reformulation._SpSolution(sp_id, value, [(v, c) for (v, c) in counts])
-        push!(columns, CG.PricingPrimalSolution(sp_id, sol))
-    end
-    return CG.PricingSolution(false, false, sp_obj, sp_bound, columns)
+    best = minimum((path.reduced_cost for path in paths); init=θ)
+    return OracleAnswer(solutions, exact ? best : -Inf)
 end
 
 # ── Model ─────────────────────────────────────────────────────────────────────
@@ -173,16 +141,17 @@ function merge_edge_variables!(decomp, sp_id, arcs, arc_vars, arc_x, sink)
 end
 
 """
-    build_cvrp_model(inst; ng = 0, bucket_steps = (10.0, 1.0), xi = 25.0, max_paths = 1, theta = -1e-6, ...) -> (decomp, cut_graph)
+    build_cvrp_model(inst; ng = 0, bucket_steps = (10.0, 1.0), xi = 25.0, max_paths = 1, theta = -1e-6, ...) -> (decomp, cut_graph, totals)
 
 Arc-flow CVRP decomposed with Dantzig-Wolfe over graph vertex 1 = depot out,
 2:n+1 = customers, n+2 = depot in. The master covers each customer exactly
 once; a single subproblem (identical vehicles, 0 to `fleet` routes) owns the
-arc variables and flow conservation. Capacity is not a constraint: the pricing
+arc variables, flow conservation and `y`, which is 1 when the vehicle is used. Capacity is not a constraint: the pricing
 oracle enforces it as the bucket graph's main resource, with ng-route
 relaxation of neighborhood size `ng` (0 = off). The remaining keywords are the flags of
 `bgspprc-solve`, with its defaults; `theta` is the threshold θ of bgspprc, the reduced cost below which a route is
-returned by pricing. `cut_graph` is what the cut separator of `cuts.jl` reads.
+returned by pricing. `cut_graph` is what the cut separator of `cuts.jl` reads, `totals` the
+pricing statistics, summed over all calls.
 """
 function build_cvrp_model(
     inst::CVRPInstance; ng::Int=0, bucket_steps=(10.0, 1.0), xi::Float64=25.0, max_paths::Int=1, theta::Float64=-1.0e-6,
@@ -216,16 +185,20 @@ function build_cvrp_model(
     model = Model(HiGHS.Optimizer)
     set_silent(model)
     @variable(model, x[k in K, i in 1:sink, j in 1:sink; (i, j) in arcs], Bin)
+    @variable(model, y[k in K], Bin)
     # Constraints are indexed 1:n (customer c is vertex c + 1).
     @constraint(model, cover[c in 1:n], sum(x[k, j, c+1] for k in K, j in inn[c+1]) == 1)
     @constraint(model, flow[k in K, c in 1:n],
         sum(x[k, j, c+1] for j in inn[c+1]) == sum(x[k, c+1, j] for j in out[c+1]))
+    @constraint(model, depart[k in K], sum(x[k, 1, j] for j in out[1]) == y[k])
     @objective(model, Min, sum(cost(a) * x[k, a...] for k in K, a in arcs))
 
     progress("JuMP model built")
     decomp, sp_map = @dantzig_wolfe model begin
         x[k, _, _] => subproblem(k)
+        y[k] => setup(k)
         flow[k, _] => subproblem(k)
+        depart[k] => subproblem(k)
         cover[_] => master()
     end
     sp_id = sp_map[K]
@@ -245,11 +218,10 @@ function build_cvrp_model(
     arc_x = Dict(a => x[K, a...] for a in arcs)
     arc_vars = [Vertigo.Reformulation.mapped_subproblem_var(decomp, arc_x[a])[2] for a in arcs]
     edge_branching && merge_edge_variables!(decomp, sp_id, arcs, arc_vars, arc_x, sink)
-    pricer = CVRPPricer(solver, arc_vars, findall(a -> a[1] == 1, arcs), theta)
-    pricer.totals[:n_verts] = sink
-    pricer.totals[:n_arcs] = length(arcs)
-    sp_models(decomp)[sp_id] = pricer
-    return decomp, CVRPCutGraph(inst, arcs, decomp, sp_id, arc_vars, sink)
+    totals = Dict{Symbol,Float64}(:n_verts => sink, :n_arcs => length(arcs))
+    pricer = RoutePricer(solver, findall(a -> a[1] == 1, arcs), theta, totals)
+    set_pricer!(query -> price_routes(pricer, query), decomp, [[arc_x[a] for a in arcs]; y[K]])
+    return decomp, CVRPCutGraph(inst, arcs, decomp, sp_id, arc_vars, sink), totals
 end
 
 # ── Node selection ────────────────────────────────────────────────────────────
@@ -278,7 +250,7 @@ function solve_cvrp(
     cg_log_level::Int=0, log_level::Int=1, capacity_cuts::Bool=false, kpath_cuts::Bool=false,
     cut_rounds::Int=20, kwargs...
 )
-    decomp, cut_graph = build_cvrp_model(inst; kwargs...)
+    decomp, cut_graph, totals = build_cvrp_model(inst; kwargs...)
     sep = capacity_cuts || kpath_cuts ? CVRPCutSeparator(cut_graph; capacity_cuts, kpath_cuts) : nothing
     progress("starting branch-and-price")
     config = BranchCutPriceConfig(;
@@ -290,7 +262,6 @@ function solve_cvrp(
         max_cut_rounds=sep === nothing ? 0 : cut_rounds, min_gap_improvement=1e-4
     )
     out = run_branch_and_price(BranchCutPriceWorkspace(decomp, config))
-    totals = only(values(sp_models(decomp))).totals
     if sep !== nothing
         totals[:capacity_cuts] = sep.counts[:capacity]
         totals[:kpath_cuts] = sep.counts[:kpath]
