@@ -75,6 +75,12 @@ function accumulate!(totals, st::BGSPPRCC.Stats, n_paths)
     return totals
 end
 
+function solve_counted!(pricer::RoutePricer, arc_cost)
+    paths, exact = BGSPPRCC.solve!(pricer.solver, arc_cost, pricer.threshold)
+    accumulate!(pricer.totals, BGSPPRCC.stats(pricer.solver), length(paths))
+    return paths, exact
+end
+
 """
     price_routes(pricer, query) -> OracleAnswer
 
@@ -89,9 +95,14 @@ function price_routes(pricer::RoutePricer, query::OracleQuery)
     # convexity duals, so the cost of a path is the reduced cost of its column and θ applies as is.
     arc_cost = query.costs[1:end-1]
     arc_cost[pricer.depot_arcs] .+= query.costs[end]
-    θ = pricer.threshold
-    paths, exact = BGSPPRCC.solve!(pricer.solver, arc_cost, θ)
-    accumulate!(pricer.totals, BGSPPRCC.stats(pricer.solver), length(paths))
+    paths, exact = solve_counted!(pricer, arc_cost)
+    # A heuristic stage that finds no route proves nothing, but moves the solver to its next
+    # stage: there are two before the exact one.
+    for _ in 1:2
+        if isempty(paths) && !exact
+            paths, exact = solve_counted!(pricer, arc_cost)
+        end
+    end
 
     solutions = map(paths) do path
         values = zeros(length(query.costs))
@@ -103,7 +114,7 @@ function price_routes(pricer::RoutePricer, query::OracleQuery)
     end
     # Only the exact stage proves optimality: with no route below θ, θ is a valid lower bound
     # and otherwise the best route is the optimum. A heuristic stage gives columns, no bound.
-    best = minimum((path.reduced_cost for path in paths); init=θ)
+    best = minimum((path.reduced_cost for path in paths); init=pricer.threshold)
     return OracleAnswer(solutions, exact ? best : -Inf)
 end
 
