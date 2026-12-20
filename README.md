@@ -165,7 +165,7 @@ on the 3 instances of set A, and from 0.60% to 0.12% on the 2 instances of set P
 ```sh
 julia --project=. tools/bench.jl --set quick           # 5 instances, under 3 minutes
 tools/fetch_instances.sh                               # needs bsdtar
-julia --project=. tools/bench.jl --set full            # A, B, E, F, M, P, and X up to 200 vertices
+julia --project=. tools/bench.jl --set full            # A, B, E, F, M, P, and X up to 200 customers
 ```
 
 `bench.jl` writes `results/*.csv` and `*.json`. It stops with an error if the checker refuses a solution, or if a bound
