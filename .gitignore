@@ -4,3 +4,4 @@ deps/build/
 *.log
 results/
 scratch/
+instances/[ABEFMPX]/
