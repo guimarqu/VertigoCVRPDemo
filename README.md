@@ -66,6 +66,18 @@ These are for A-n32-k5, whose optimum is 784 (CVRPLIB). The settings are
 No k-path cut is found on A-n32-k5. The demands there are small compared with the
 capacity, so the bin-packing number of a set never exceeds `⌈q(S)/Q⌉`.
 
+## Instances
+
+`instances/` holds four small instances of CVRPLIB, by Augerat et al. The optimal
+values are those written in the files:
+
+| Instance | Customers | Optimum |
+|---|---|---|
+| A-n32-k5 | 31 | 784 |
+| A-n37-k5 | 36 | 669 |
+| A-n39-k5 | 38 | 822 |
+| P-n40-k5 | 39 | 458 |
+
 ## Checking a result
 
 `tools/reference.jl` enumerates every elementary, capacity-feasible route, then
