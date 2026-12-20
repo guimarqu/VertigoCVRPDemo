@@ -8,12 +8,14 @@ import MathOptInterface as MOI
 
 include("model.jl")
 include("pricers/bucket_graph.jl")
+include("pricers/initial_routes.jl")
 include("cuts/support_graph.jl")
 include("cuts/rounded_capacity.jl")
 include("cuts/kpath.jl")
 include("tools/read_instance.jl")
 include("tools/check_solution.jl")
 include("tools/merge_edge_variables.jl")
+include("tools/complete_runs.jl")
 
 # ── Node selection ────────────────────────────────────────────────────────────
 
@@ -57,9 +59,10 @@ end
 
 Solve `inst` by branch-cut-and-price.
 
-Returns the `BPOutput` of Vertigo, the routes of its incumbent (`nothing` if there is none),
-which `check_solution` has accepted, and the statistics of the pricing and the numbers of cuts,
-summed over the whole search.
+Returns:
+- the `BPOutput` of Vertigo, without a bound if the time ran out at the root;
+- the routes of its incumbent, which `check_solution` has accepted, or `nothing`;
+- the statistics of the pricing, the numbers of cuts and the times, summed over the whole search.
 
 The options that are not listed here are those of `RoutePricer`. `integer_objective = false`
 makes column generation converge without rounding its bound: `output.root_lp_value` is then the
@@ -68,12 +71,16 @@ LP bound of the root, and not any value with the same rounding up.
 function solve_cvrp(
     inst::CVRPInstance; strategy = Vertigo.TreeSearch.DualBoundBestFirstStrategy(),
     edge_branching = true, capacity_cuts = true, kpath_cuts = true, cut_rounds = 20,
+    min_gap_improvement = 1e-4,
     node_limit = typemax(Int), time_limit = Inf, integer_objective = nothing,
-    rmp_heuristic = true, log_level = 0, cg_log_level = 0, pricer_options...
+    rmp_heuristic = true, strong_branching = false, log_level = 0, cg_log_level = 0, pricer_options...
 )
-    model = build_model(inst)
-    set_optimizer(model, optimizer_with_attributes(HiGHS.Optimizer, "threads" => 1))
-    decomposition = decompose(model)
+    seconds = Dict{Symbol,Float64}()    # time spent in each part
+    seconds[:model] = @elapsed begin
+        model = build_model(inst)
+        set_optimizer(model, optimizer_with_attributes(HiGHS.Optimizer, "threads" => 1))
+    end
+    seconds[:decomposition] = @elapsed decomposition = decompose(model)
 
     A = arcs(inst)
     K = only(axes(model[:y], 1))
@@ -81,19 +88,30 @@ function solve_cvrp(
     if edge_branching
         merge_edge_variables!(decomposition, A, arc_vars)
     end
-    pricer = RoutePricer(inst, A; pricer_options...)
-    set_pricer!(query -> price_routes(pricer, query), decomposition, [arc_vars; model[:y][K]])
+    pricer = RoutePricer(inst, A; first_routes = initial_routes(inst), pricer_options...)
+    set_pricer!(
+        timed(query -> price_routes(pricer, query), seconds, :pricing),
+        decomposition, [arc_vars; model[:y][K]]
+    )
 
     counts = Dict{Symbol,Int}()
-    separator = cut_separator(SupportGraph(inst, A, arc_vars), counts; capacity_cuts, kpath_cuts)
+    families = cut_separator(SupportGraph(inst, A, arc_vars), counts; capacity_cuts, kpath_cuts)
+    separator = families === nothing ? nothing :
+        CustomCutSeparator(timed(x -> separate(families, x), seconds, :separation))
+    branching_strategy = CompleteRuns(
+        strong_branching ? Vertigo.Branching.MultiPhaseStrongBranching() :
+        Vertigo.Branching.MostFractionalBranching()
+    )
     config = BranchCutPriceConfig(;
         colgen = ColGenConfig(; silent = log_level == 0 && cg_log_level == 0, integer_objective),
         strategy, node_limit, time_limit, log_level, cg_log_level, rmp_heuristic,
         rmp_time_limit = 10.0, separator,
-        max_cut_rounds = separator === nothing ? 0 : cut_rounds, min_gap_improvement = 1e-4
+        max_cut_rounds = separator === nothing ? 0 : cut_rounds, min_gap_improvement,
+        branching_strategy
     )
     workspace = BranchCutPriceWorkspace(decomposition, config)
-    output = run_branch_and_price(workspace)
+    seconds[:search] = @elapsed output =
+        proved_output(run_branch_and_price(workspace), branching_strategy, workspace)
     routes = incumbent_routes(workspace, output.incumbent, decomposition, A, arc_vars)
     if routes !== nothing
         cost = check_solution(inst, routes)
@@ -101,7 +119,19 @@ function solve_cvrp(
             error("the routes cost $cost, Vertigo announces $(output.incumbent.obj_value)")
         end
     end
-    return output, routes, merge(pricer.totals, counts)
+    totals = merge(pricer.totals, counts, Dict(Symbol(part, :_s) => t for (part, t) in seconds))
+    return output, routes, totals
+end
+
+# `f`, with the time of its calls added to `seconds[part]`.
+function timed(f, seconds, part)
+    seconds[part] = 0.0
+    return function (argument)
+        start = time_ns()
+        result = f(argument)
+        seconds[part] += (time_ns() - start) / 1e9
+        return result
+    end
 end
 
 incumbent_routes(workspace, ::Nothing, decomposition, arcs, arc_vars) = nothing
@@ -143,6 +173,7 @@ const CLI_OPTIONS = [
     :kpath_cuts => (true, "separate k-path cuts, k(S) = bin-packing number of S (robust form)"),
     :cut_rounds => (20, "cut rounds per node"),
     :edge_branching => (true, "branch on edge flows x_ij + x_ji instead of directed arcs"),
+    :strong_branching => (false, "probe the candidates before branching, not the most fractional one"),
     :strategy => ("best-first", "node selection: depth-first|best-first|random"),
     :all_strategies => (false, "solve once per node selection strategy, and compare them"),
     :seed => (1, "seed of the random node selection"),
@@ -151,7 +182,7 @@ const CLI_OPTIONS = [
     :log_level => (1, "branch-and-price log: 0 = off, 1 = one line per node, 2 = verbose"),
     :cg_log_level => (0, "column generation log: 0 = off, 1 = one line per iteration"),
     :ng => (8, "ng-neighbourhood size, at most 31; 0 disables"),
-    :max_paths => (30, "routes returned per pricing call; 0 = all"),
+    :max_paths => (100, "routes returned per pricing call; 0 = all"),
     :theta => (-1.0e-6, "routes with a reduced cost below this threshold are kept"),
     :stage => ("exact", "stage to start pricing in: heuristic1|heuristic2|exact"),
     :steps => ("10,1", "bucket step sizes S1,S2"),
@@ -160,7 +191,7 @@ const CLI_OPTIONS = [
     :mono => (false, "forward labeling only"),
     :parallel => (false, "label with several threads"),
     :stats => (false, "print pricing statistics, summed over all calls"),
-    :timing => (false, "print the pricing phase timings, summed over all calls"),
+    :timing => (false, "print where the time goes"),
     :csv => (false, "print nothing but a CSV table"),
     :version => (false, "print the bgspprc version and exit"),
 ]
@@ -278,11 +309,12 @@ function print_report(opts, inst, out, totals, theta, elapsed, strategy; header=
             "label_state_bytes=$(i(:label_state_bytes))")
     end
     if opts[:timing]
-        fw, bw, cb, cc, pe = t(:forward_labeling_ms), t(:backward_labeling_ms), t(:completion_bounds_ms),
-        t(:concatenation_ms), t(:path_extraction_ms)
-        println("  timing:  fw=$(round(fw; digits = 3))ms  bw=$(round(bw; digits = 3))ms  " *
-            "completion=$(round(cb; digits = 3))ms  concat=$(round(cc; digits = 3))ms  " *
-            "paths=$(round(pe; digits = 3))ms  sum=$(round(fw + bw + cb + cc + pe; digits = 3))ms")
+        seconds(k) = "$(round(t(k); digits = 2)) s"
+        println("  model=$(seconds(:model_s))  decomposition=$(seconds(:decomposition_s))  search=$(seconds(:search_s)), of which")
+        println("  pricing=$(seconds(:pricing_s))  separation=$(seconds(:separation_s))  " *
+            "master and the rest=$(round(t(:search_s) - t(:pricing_s) - t(:separation_s); digits = 2)) s")
+        parts = (:forward_labeling_ms, :backward_labeling_ms, :completion_bounds_ms, :concatenation_ms, :path_extraction_ms)
+        println("  pricing phases: ", join(("$(chopsuffix(String(k), "_ms"))=$(round(t(k) / 1000; digits = 2)) s" for k in parts), "  "))
     end
 end
 
@@ -330,8 +362,12 @@ function main(args)
             cg_log_level = opts[:csv] ? 0 : opts[:cg_log_level],
             capacity_cuts = opts[:capacity_cuts], kpath_cuts = opts[:kpath_cuts],
             cut_rounds = opts[:cut_rounds], edge_branching = opts[:edge_branching],
+            strong_branching = opts[:strong_branching],
             pricer_options(opts)...
         )
+        if out.best_dual_bound == -Inf && !opts[:csv]
+            println("The time ran out at the root: no bound is proved, ignore the one of the log above.")
+        end
         print_report(opts, inst, out, totals, opts[:theta], elapsed, name; header = k == 1)
         if routes !== nothing && !opts[:csv]
             print_routes(inst, routes)

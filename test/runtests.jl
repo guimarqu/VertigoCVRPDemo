@@ -40,7 +40,8 @@ const A_N32_K5_OPTIMUM = [
             full; options..., capacity_cuts = true, kpath_cuts = true, edge_branching = false
         )
         @test output.status == Vertigo.OPTIMAL
-        @test output.root_lp_value ≈ 781.7 atol = 1e-9
+        # 781.7 at the time: the local search of `candidate_sets` finds more cuts.
+        @test 781.7 - 1e-9 <= output.root_lp_value <= 784 + 1e-9
         @test output.incumbent.obj_value ≈ 784 atol = 1e-9
         @test totals[:kpath] == 0
     end
@@ -131,6 +132,43 @@ end
         @test price_routes(RoutePricer(inst, A; ng = 2), query).bound <= optimum + 1e-6
     end
     @test isempty(price_routes(RoutePricer(inst, A), OracleQuery(ones(length(A) + 1), MOI.MIN_SENSE)).solutions)
+end
+
+# A run cut by the time limit must not claim anything false, wherever the cut falls.
+@testset "time limit, strong branching = $strong_branching" for strong_branching in (false, true)
+    inst = read_cvrp(joinpath(@__DIR__, "..", "instances", "A-n32-k5.vrp"); customers = 16, fleet = 3)
+    optimum = solve_cvrp(inst; strong_branching)[1].incumbent.obj_value
+    # Without cuts the tree has many nodes, so the limits fall at the root and after it.
+    for time_limit in [0.0; 10 .^ range(-3, 0; length = 25)]
+        output, routes, _ = solve_cvrp(
+            inst; time_limit, strong_branching, capacity_cuts = false, kpath_cuts = false
+        )
+        @test output.best_dual_bound <= optimum + 1e-6
+        @test output.status in (Vertigo.OPTIMAL, Vertigo.TIME_LIMIT)
+        if output.status == Vertigo.OPTIMAL
+            @test check_solution(inst, routes) == optimum
+        end
+        if time_limit == 0
+            @test output.best_dual_bound == -Inf
+        end
+    end
+end
+
+@testset "initial routes" begin
+    inst = read_cvrp(A_N32_K5)
+    for λ in (0.4, 1.0, 2.0)
+        free = CVRPInstance(inst.name, 1, 31, inst.capacity, inst.demand, inst.dist)
+        # The checker accepts them: every customer once, capacity respected.
+        @test 784 <= check_solution(free, savings_routes(inst, λ)) < 1200
+    end
+    A = arcs(inst)
+    pricer = RoutePricer(inst, A; first_routes = [[2, 3], [4]])
+    query = OracleQuery(zeros(length(A) + 1), MOI.MIN_SENSE)
+    answer = price_routes(pricer, query)
+    @test answer.bound == -Inf
+    @test [sum(inst.dist[a...] * v for (a, v) in zip(A, s)) for s in answer.solutions] ==
+        [route_cost(inst, [2, 3]), route_cost(inst, [4])]
+    @test isempty(price_routes(pricer, query).solutions)    # then it solves the problem
 end
 
 @testset "cuts are satisfied by an optimal solution" begin

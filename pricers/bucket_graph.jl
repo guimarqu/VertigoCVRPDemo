@@ -177,6 +177,7 @@ struct RoutePricer
     depot_arcs::Vector{Int}         # positions of the arcs that leave the depot: a route uses one
     threshold::Float64              # only routes with a reduced cost below it are returned
     totals::Dict{Symbol,Float64}    # solver statistics summed over all pricing calls
+    first_answer::Vector{Vector{Float64}}    # columns of the first call, see initial_routes.jl
 end
 
 # The `ng` closest customers of v (itself included), by distance.
@@ -186,7 +187,7 @@ function ng_neighbors(inst::CVRPInstance, v, ng)
 end
 
 """
-    RoutePricer(inst, arcs; ng = 8, max_paths = 30, theta = -1e-6, options...) -> RoutePricer
+    RoutePricer(inst, arcs; ng = 8, max_paths = 100, theta = -1e-6, options...) -> RoutePricer
 
 Build the bucket graph of the routes of `inst`.
 
@@ -195,9 +196,11 @@ Inputs:
 - `ng`: size of the ng-neighbourhoods, at most 31; 0 allows every cycle
 - `max_paths`: number of routes returned per call, 0 for all
 - `theta`: only routes with a reduced cost below it are returned
+- `first_routes`: routes that the first call returns, instead of solving the problem
 - `options`: those of `BGSPPRCC.Solver`
 """
-function RoutePricer(inst::CVRPInstance, arcs; ng = 8, max_paths = 30, theta = -1.0e-6, options...)
+function RoutePricer(inst::CVRPInstance, arcs; ng = 8, max_paths = 100, theta = -1.0e-6,
+        first_routes = Vector{Int}[], options...)
     # The bucket graph wants paths: the arcs back to the depot go to a copy of it, the sink.
     sink = length(inst.demand) + 1
     neighbourhoods = [v in customers(inst) ? ng_neighbors(inst, v, ng) : [v] for v in 1:sink]
@@ -212,7 +215,23 @@ function RoutePricer(inst::CVRPInstance, arcs; ng = 8, max_paths = 30, theta = -
         ng = ng > 0 ? neighbourhoods : nothing, max_paths, options...
     )
     totals = Dict{Symbol,Float64}(:n_verts => sink, :n_arcs => length(arcs))
-    return RoutePricer(solver, findall(a -> a[1] == DEPOT, arcs), theta, totals)
+    return RoutePricer(
+        solver, findall(a -> a[1] == DEPOT, arcs), theta, totals, _route_columns(inst, arcs, first_routes)
+    )
+end
+
+# Values of the arcs, then of `y`, for each route.
+function _route_columns(inst, arcs, routes)
+    position = Dict(a => k for (k, a) in enumerate(arcs))
+    return map(routes) do route
+        values = zeros(length(arcs) + 1)
+        tour = [DEPOT; route; DEPOT]
+        for a in zip(tour[1:end-1], tour[2:end])
+            values[position[a]] = 1.0
+        end
+        values[end] = 1.0
+        return values
+    end
 end
 
 # Counters add up over the calls; sizes are those of the last call.
@@ -241,6 +260,12 @@ Find routes of negative reduced cost. `query.costs` holds the reduced costs of t
 followed by the one of `y`, and so do the solutions returned.
 """
 function price_routes(pricer::RoutePricer, query::OracleQuery)
+    if !isempty(pricer.first_answer)
+        columns = copy(pricer.first_answer)
+        empty!(pricer.first_answer)
+        return OracleAnswer(columns, -Inf)    # heuristic: no bound
+    end
+
     # The cost of `y` is paid once per route, on its departure from the depot. It holds the
     # convexity duals, so the cost of a path is the reduced cost of its column.
     arc_cost = query.costs[1:end-1]
