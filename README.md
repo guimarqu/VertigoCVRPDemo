@@ -253,3 +253,11 @@ Root of E-n101-k14 (100 customers) with cuts, one indicative run:
 | A run ends late by one node after the time limit, and gives no bound if the root is not finished | Vertigo can return a wrong bound or a wrong `OPTIMAL` when the time runs out inside column generation. `tools/complete_runs.jl` avoids it | `ISSUES_DRAFT.md` (3) |
 | F-n72-k4 and P-n101-k4 are not solved: one pricing call uses more than 16 GB, at the root | Few long routes: the labeling keeps too many partial routes. Vertigo cannot interrupt a pricing call, so `bench.jl` runs each instance in a process with a memory and a time limit | — |
 | `capi/bgspprc_c.cpp` is our own C shim | bucket-graph-spprc has no C API at the pinned commit | — |
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+
+`instances/A-n32-k5.vrp` (Augerat et al.) and the files that `tools/fetch_instances.sh` downloads
+are not covered: they keep the terms of their authors. bucket-graph-spprc is a separate project,
+with its own licence.
