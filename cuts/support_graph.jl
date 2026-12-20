@@ -36,8 +36,9 @@ function edge_flows(g::SupportGraph, x)
     return flows
 end
 
-# Customer sets to test: the connected components of the support graph without the depot,
-# and the sets grown greedily from each customer along the heaviest edge.
+# Customer sets to test: the connected components of the support graph without the depot, the
+# sets grown greedily from each customer along the heaviest edge, and the best of these sets
+# after a local search.
 function candidate_sets(g::SupportGraph, flows)
     w = Dict(i => Dict{Int,Float64}() for i in g.customers)
     for ((u, v), val) in flows
@@ -55,6 +56,67 @@ function candidate_sets(g::SupportGraph, flows)
             push!(sets, sort(component))
         end
         _grow_from!(sets, w, i)
+    end
+    slack(S) = cut_flow(flows, S) - 2 * capacity_bound(g, S)
+    most_promising = sort!([(slack(S), S) for S in sets])
+    for (_, S) in first(most_promising, MAX_IMPROVED_SETS)
+        _improve_set!(sets, g, w, S)
+    end
+    return sets
+end
+
+const MAX_IMPROVED_SETS = 100
+const MAX_MOVES = 10
+
+# Tabu search in the spirit of Augerat et al. (1998): add, remove or exchange a customer, always
+# taking the move with the smallest slack x(δ(S)) - 2⌈d(S)/Q⌉, even if it is worse than the
+# current one, and never moving the same customer twice. Every set met goes to `sets`.
+function _improve_set!(sets, g, w, start)
+    S = Set(start)
+    moved = Set{Int}()
+    flow(u, v) = get(w[u], v, 0.0)
+    connection = Dict(u => sum((c for (v, c) in w[u] if v in S); init = 0.0) for u in g.customers)
+    crossing = sum(2 - connection[u] for u in S)    # x(δ(S)): each customer has degree 2
+    load = total_demand(g, S)
+    for _ in 1:MAX_MOVES
+        # 0 stands for "no customer": an addition has nothing to remove, and conversely.
+        outside = [0; [v for v in g.customers if !(v in S) && !(v in moved) && connection[v] > 0]]
+        inside = [0; [u for u in S if !(u in moved)]]
+        best = (Inf, 0, 0)
+        for v in outside, u in inside
+            if (v, u) != (0, 0) && !(v == 0 && length(S) == 1)
+                new_crossing, new_load = crossing, load
+                if v != 0
+                    new_crossing += 2 - 2 * connection[v]
+                    new_load += g.demand[v]
+                end
+                if u != 0
+                    new_crossing += 2 * connection[u] - 2
+                    new_load -= g.demand[u]
+                end
+                if u != 0 && v != 0
+                    new_crossing += 2 * flow(u, v)
+                end
+                slack = new_crossing - 2 * ceil(new_load / g.capacity - 1e-9)
+                best = min(best, (slack, v, u))
+            end
+        end
+        _, v, u = best
+        if (v, u) == (0, 0)
+            return sets
+        end
+        for (customer, sign) in ((v, 1), (u, -1))
+            if customer != 0
+                sign == 1 ? push!(S, customer) : delete!(S, customer)
+                push!(moved, customer)
+                load += sign * g.demand[customer]
+                crossing += sign * (2 - 2 * connection[customer])
+                for (neighbour, c) in w[customer]
+                    connection[neighbour] += sign * c
+                end
+            end
+        end
+        push!(sets, sort!(collect(S)))
     end
     return sets
 end
