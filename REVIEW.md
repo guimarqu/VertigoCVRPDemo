@@ -71,3 +71,11 @@ below are indicative only. File names are those of commit 922e83b.
 - The README says that three strategies run, but not that there is no way to run only one.
 - The results table does not name the branching rule (arcs, since `--edge-branching` is off).
 - #99 is listed as a limit, and it is closed.
+
+## 5. What was done since
+
+- B1, B2 and B3 are fixed: every solution is checked, the number of routes follows CVRPLIB set by set,
+  and the benchmark measures the root without rounding the bounds.
+- The demo is split into the tree of the common brief, with a compact `model.jl`. One run solves the
+  instance once, with ng-routes, cuts and edge branching by default.
+- Tests cover the example, the reader, the checker, the pricer, the cuts and the time limit.
