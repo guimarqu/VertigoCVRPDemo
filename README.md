@@ -14,7 +14,7 @@ through a small C shim.
   setup variable `y` carries the convexity duals, so the cost of a path is the
   reduced cost of its column.
 - Cuts are optional: rounded capacity cuts, and k-path cuts in their robust form
-  (`cuts.jl`).
+  (`cuts/`).
 
 ## Requirements
 
@@ -37,12 +37,10 @@ another build, set `BGSPPRC_C_LIB`.
 ## Run
 
 ```sh
-julia --project=. cvrp.jl instances/A-n32-k5.vrp --ng 8 --max-paths 30 --capacity-cuts
-julia --project=. cvrp.jl --help
+julia --project=. run.jl instances/A-n32-k5.vrp --ng 8 --max-paths 30 --capacity-cuts
+julia --project=. run.jl --help
+julia --project=. test/runtests.jl
 ```
-
-Each run solves the instance once per node selection strategy: depth-first,
-best-first, and random.
 
 | Option | What it does |
 |---|---|
@@ -50,6 +48,8 @@ best-first, and random.
 | `--kpath-cuts` | Separate k-path cuts, where k(S) is the bin-packing number of S |
 | `--cut-rounds N` | Cut rounds per node (default 20) |
 | `--edge-branching` | Branch on edge flows `x_ij + x_ji` instead of arcs |
+| `--strategy NAME` | Node selection: `best-first` (default), `depth-first` or `random` |
+| `--all-strategies` | Solve once per node selection strategy, and compare them |
 | `--customers N`, `--fleet K` | Keep the first N customers; cap the routes at K |
 | `--ng`, `--max-paths`, `--steps`, `--mono`, ... | Pricing options of `bgspprc-solve` |
 

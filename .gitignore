@@ -2,3 +2,5 @@ Manifest.toml
 deps/bucket-graph-spprc/
 deps/build/
 *.log
+results/
+scratch/
