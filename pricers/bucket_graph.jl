@@ -52,19 +52,19 @@ end
     Solver(; n_vertices, source, sink, arc_from, arc_to, arc_cost, arc_resource,
              vertex_lb, vertex_ub, n_main = 1, ng = nothing, bucket_steps = (10.0, 1.0),
              xi = 25.0, max_paths = 1, bidirectional = true, stage = :exact, auto_steps = false,
-             parallel = true, parallel_bidir = true)
+             parallel = false, parallel_bidir = false)
 
 Build a bucket-graph solver. Vertices are 1-based; `arc_resource[r][a]` and
 `vertex_lb[r][v]`, `vertex_ub[r][v]` give resource `r`, the first `n_main` of which
 span the bucket grid. `ng[v]` lists the ng-neighbours of `v` (at most 31). Without `ng`,
 elementarity is not enforced. A bucket step `<= 0` is derived from `xi`, the maximum number of buckets
-per vertex (BG2021 §6.3): `range / xi`, rounded to 0.1. The keyword defaults are those of `bgspprc-solve`; `stage` is the
+per vertex (BG2021 §6.3): `range / xi`, rounded to 0.1. The keyword defaults are those of `bgspprc-solve`, but for the threads; `stage` is the
 stage the solver starts in (`:heuristic1`, `:heuristic2` or `:exact`), after which it progresses by itself.
 """
 function Solver(;
         n_vertices, source, sink, arc_from, arc_to, arc_cost, arc_resource, vertex_lb, vertex_ub,
         n_main = 1, ng = nothing, bucket_steps = (10.0, 1.0), xi = 25.0, max_paths = 1, bidirectional = true,
-        stage = :exact, auto_steps = false, parallel = true, parallel_bidir = true
+        stage = :exact, auto_steps = false, parallel = false, parallel_bidir = false
     )
     n_arcs, n_res = length(arc_from), length(arc_resource)
     from = Int32.(arc_from .- 1)
@@ -186,17 +186,18 @@ function ng_neighbors(inst::CVRPInstance, v, ng)
 end
 
 """
-    RoutePricer(inst, arcs; ng = 0, theta = -1e-6, options...) -> RoutePricer
+    RoutePricer(inst, arcs; ng = 8, max_paths = 30, theta = -1e-6, options...) -> RoutePricer
 
 Build the bucket graph of the routes of `inst`.
 
 Inputs:
 - `arcs`: the arcs `(i, j)`, in the order of the costs that `price_routes` receives
 - `ng`: size of the ng-neighbourhoods, at most 31; 0 allows every cycle
+- `max_paths`: number of routes returned per call, 0 for all
 - `theta`: only routes with a reduced cost below it are returned
 - `options`: those of `BGSPPRCC.Solver`
 """
-function RoutePricer(inst::CVRPInstance, arcs; ng = 0, theta = -1.0e-6, options...)
+function RoutePricer(inst::CVRPInstance, arcs; ng = 8, max_paths = 30, theta = -1.0e-6, options...)
     # The bucket graph wants paths: the arcs back to the depot go to a copy of it, the sink.
     sink = length(inst.demand) + 1
     neighbourhoods = [v in customers(inst) ? ng_neighbors(inst, v, ng) : [v] for v in 1:sink]
@@ -208,7 +209,7 @@ function RoutePricer(inst::CVRPInstance, arcs; ng = 0, theta = -1.0e-6, options.
         # The load is the only resource: it grows by the demand of the vertex entered.
         arc_resource = [[inst.demand[j] for (_, j) in arcs]],
         vertex_lb = [zeros(sink)], vertex_ub = [fill(inst.capacity, sink)],
-        ng = ng > 0 ? neighbourhoods : nothing, options...
+        ng = ng > 0 ? neighbourhoods : nothing, max_paths, options...
     )
     totals = Dict{Symbol,Float64}(:n_verts => sink, :n_arcs => length(arcs))
     return RoutePricer(solver, findall(a -> a[1] == DEPOT, arcs), theta, totals)

@@ -1,6 +1,6 @@
 # Command line of the demo: assembles the model, the pricer, the cuts and the configuration.
 #
-#   julia --project=. run.jl instances/A-n32-k5.vrp --ng 8 --max-paths 30 --capacity-cuts
+#   julia --project=. run.jl instances/A-n32-k5.vrp
 
 using HiGHS
 using Random
@@ -12,6 +12,7 @@ include("cuts/support_graph.jl")
 include("cuts/rounded_capacity.jl")
 include("cuts/kpath.jl")
 include("tools/read_instance.jl")
+include("tools/check_solution.jl")
 include("tools/merge_edge_variables.jl")
 
 # ── Node selection ────────────────────────────────────────────────────────────
@@ -52,21 +53,26 @@ function cut_separator(graph, counts; capacity_cuts, kpath_cuts)
 end
 
 """
-    solve_cvrp(inst; options...) -> (output, totals)
+    solve_cvrp(inst; options...) -> (output, routes, totals)
 
-Solve `inst` by branch-cut-and-price. Returns the `BPOutput` of Vertigo, and the statistics of
-the pricing and the numbers of cuts, summed over the whole search.
+Solve `inst` by branch-cut-and-price.
 
-The options that are not listed here are those of `RoutePricer`.
+Returns the `BPOutput` of Vertigo, the routes of its incumbent (`nothing` if there is none),
+which `check_solution` has accepted, and the statistics of the pricing and the numbers of cuts,
+summed over the whole search.
+
+The options that are not listed here are those of `RoutePricer`. `integer_objective = false`
+makes column generation converge without rounding its bound: `output.root_lp_value` is then the
+LP bound of the root, and not any value with the same rounding up.
 """
 function solve_cvrp(
     inst::CVRPInstance; strategy = Vertigo.TreeSearch.DualBoundBestFirstStrategy(),
-    edge_branching = false, capacity_cuts = false, kpath_cuts = false, cut_rounds = 20,
-    node_limit = typemax(Int), time_limit = 180.0, log_level = 0, cg_log_level = 0,
-    pricer_options...
+    edge_branching = true, capacity_cuts = true, kpath_cuts = true, cut_rounds = 20,
+    node_limit = typemax(Int), time_limit = Inf, integer_objective = nothing,
+    rmp_heuristic = true, log_level = 0, cg_log_level = 0, pricer_options...
 )
     model = build_model(inst)
-    set_optimizer(model, HiGHS.Optimizer)
+    set_optimizer(model, optimizer_with_attributes(HiGHS.Optimizer, "threads" => 1))
     decomposition = decompose(model)
 
     A = arcs(inst)
@@ -81,44 +87,78 @@ function solve_cvrp(
     counts = Dict{Symbol,Int}()
     separator = cut_separator(SupportGraph(inst, A, arc_vars), counts; capacity_cuts, kpath_cuts)
     config = BranchCutPriceConfig(;
-        colgen = ColGenConfig(silent = log_level == 0 && cg_log_level == 0),
-        strategy, node_limit, time_limit, log_level, cg_log_level, rmp_time_limit = 10.0,
-        separator, max_cut_rounds = separator === nothing ? 0 : cut_rounds,
-        min_gap_improvement = 1e-4
+        colgen = ColGenConfig(; silent = log_level == 0 && cg_log_level == 0, integer_objective),
+        strategy, node_limit, time_limit, log_level, cg_log_level, rmp_heuristic,
+        rmp_time_limit = 10.0, separator,
+        max_cut_rounds = separator === nothing ? 0 : cut_rounds, min_gap_improvement = 1e-4
     )
-    output = run_branch_and_price(BranchCutPriceWorkspace(decomposition, config))
-    return output, merge(pricer.totals, counts)
+    workspace = BranchCutPriceWorkspace(decomposition, config)
+    output = run_branch_and_price(workspace)
+    routes = incumbent_routes(workspace, output.incumbent, decomposition, A, arc_vars)
+    if routes !== nothing
+        cost = check_solution(inst, routes)
+        if !isapprox(cost, output.incumbent.obj_value; atol = 1e-6)
+            error("the routes cost $cost, Vertigo announces $(output.incumbent.obj_value)")
+        end
+    end
+    return output, routes, merge(pricer.totals, counts)
+end
+
+incumbent_routes(workspace, ::Nothing, decomposition, arcs, arc_vars) = nothing
+
+# The routes of the incumbent, read from its columns: BPOutput gives the columns by index only.
+function incumbent_routes(workspace, incumbent, decomposition, arcs, arc_vars)
+    arc_of = Dict(
+        Vertigo.Reformulation.mapped_subproblem_var(decomposition, var) => a
+        for (a, var) in zip(arcs, arc_vars)
+    )
+    records = Dict(columns(Vertigo.Branching.bp_pool(workspace.ws)))
+    routes = Vector{Int}[]
+    for (column, count) in incumbent.non_zero_integral
+        record = records[column]
+        next = Dict{Int,Int}()
+        for (var, value) in column_nonzero_entries(record)
+            a = get(arc_of, (column_sp_id(record), var), nothing)
+            if a !== nothing && value > 0.5
+                next[a[1]] = a[2]
+            end
+        end
+        route = [next[DEPOT]]
+        while next[last(route)] != DEPOT
+            push!(route, next[last(route)])
+        end
+        append!(routes, fill(route, count))
+    end
+    return routes
 end
 
 # ── Command line ──────────────────────────────────────────────────────────────
 
-# name => (default, description). The type of the default is the one of the option; an option
-# that is `false` by default is a flag. The pricing options keep the names and the defaults
-# of `bgspprc-solve`.
+# name => (default, description). The type of the default is the one of the option; a `Bool` is a
+# flag, `--name` or `--no-name`. The pricing options keep the names of `bgspprc-solve`.
 const CLI_OPTIONS = [
     :customers => (0, "keep the first N customers; 0 = all"),
-    :fleet => (0, "max routes; 0 = the -kN of the file name, else unlimited"),
-    :capacity_cuts => (false, "separate rounded capacity cuts"),
-    :kpath_cuts => (false, "separate k-path cuts, k(S) = bin-packing number of S (robust form)"),
+    :fleet => (0, "max routes; 0 = the convention of CVRPLIB for the set"),
+    :capacity_cuts => (true, "separate rounded capacity cuts"),
+    :kpath_cuts => (true, "separate k-path cuts, k(S) = bin-packing number of S (robust form)"),
     :cut_rounds => (20, "cut rounds per node"),
-    :edge_branching => (false, "branch on edge flows x_ij + x_ji instead of directed arcs"),
+    :edge_branching => (true, "branch on edge flows x_ij + x_ji instead of directed arcs"),
     :strategy => ("best-first", "node selection: depth-first|best-first|random"),
     :all_strategies => (false, "solve once per node selection strategy, and compare them"),
     :seed => (1, "seed of the random node selection"),
     :node_limit => (typemax(Int), "branch-and-price nodes to explore; 1 = root only"),
-    :time_limit => (180.0, "wall-clock limit of each branch-and-price, in seconds"),
+    :time_limit => (3600.0, "wall-clock limit of each branch-and-price, in seconds"),
     :log_level => (1, "branch-and-price log: 0 = off, 1 = one line per node, 2 = verbose"),
     :cg_log_level => (0, "column generation log: 0 = off, 1 = one line per iteration"),
-    :ng => (0, "ng-neighbourhood size, at most 31; 0 disables"),
-    :max_paths => (1, "routes returned per pricing call; 0 = all"),
+    :ng => (8, "ng-neighbourhood size, at most 31; 0 disables"),
+    :max_paths => (30, "routes returned per pricing call; 0 = all"),
     :theta => (-1.0e-6, "routes with a reduced cost below this threshold are kept"),
     :stage => ("exact", "stage to start pricing in: heuristic1|heuristic2|exact"),
     :steps => ("10,1", "bucket step sizes S1,S2"),
     :xi => (0.0, "derive the steps from xi = X buckets per vertex (BG2021 6.3); 0 = use --steps"),
     :auto_steps => (false, "per-vertex automatic bucket steps"),
     :mono => (false, "forward labeling only"),
-    :no_parallel => (false, "sequential executor"),
-    :no_parallel_bidir => (false, "sequential forward/backward labeling"),
+    :parallel => (false, "label with several threads"),
     :stats => (false, "print pricing statistics, summed over all calls"),
     :timing => (false, "print the pricing phase timings, summed over all calls"),
     :csv => (false, "print nothing but a CSV table"),
@@ -128,8 +168,8 @@ const CLI_OPTIONS = [
 function usage()
     function line((name, (default, description)))
         flag = "--" * replace(String(name), '_' => '-')
-        if default === false
-            return "  " * rpad(flag, 28) * description
+        if default isa Bool
+            return "  " * rpad(flag, 28) * "$description (default: $(default ? "on" : "off"))"
         end
         shown = default == typemax(Int) ? "no limit" : default
         return "  " * rpad("$flag <$(typeof(default))>", 28) * "$description (default: $shown)"
@@ -137,7 +177,7 @@ function usage()
     return """
         usage: julia --project=. run.jl <instance.vrp> [options]
 
-        options (--name value or --name=value):
+        options (--name value or --name=value; --no-name turns a flag off):
         $(join(map(line, CLI_OPTIONS), "\n"))"""
 end
 
@@ -159,6 +199,11 @@ function parse_args(args)
         else
             flag, value... = split(arg[3:end], '='; limit = 2)
             name = Symbol(replace(flag, '-' => '_'))
+            negated = Symbol(replace(chopprefix(flag, "no-"), '-' => '_'))
+            if startswith(flag, "no-") && get(options, negated, nothing) isa Bool
+                options[negated] = false
+                continue
+            end
             haskey(options, name) || error("unknown option '$arg'\n\n$(usage())")
             if options[name] isa Bool
                 isempty(value) || error("option '--$flag' takes no value")
@@ -195,8 +240,7 @@ function pricer_options(opts)
         ng = opts[:ng], max_paths = opts[:max_paths], theta = opts[:theta], stage,
         bucket_steps = from_xi ? (0.0, 0.0) : (steps[1], steps[2]), xi = opts[:xi],
         auto_steps = opts[:auto_steps], bidirectional = !opts[:mono],
-        parallel = !opts[:no_parallel],
-        parallel_bidir = !opts[:no_parallel] && !opts[:no_parallel_bidir],
+        parallel = opts[:parallel], parallel_bidir = opts[:parallel],
     )
 end
 
@@ -242,6 +286,14 @@ function print_report(opts, inst, out, totals, theta, elapsed, strategy; header=
     end
 end
 
+# In the format of the CVRPLIB solution files, which number the customers from 1.
+function print_routes(inst, routes)
+    for (r, route) in enumerate(routes)
+        println("Route #$r: ", join(route .- 1, " "))
+    end
+    println("Cost ", round(Int, check_solution(inst, routes)), " (checked)")
+end
+
 function print_comparison(results)
     println("\n", rpad("strategy", 13), rpad("status", 22), rpad("nodes", 8), rpad("primal", 12), "time")
     for (strategy, out, elapsed) in results
@@ -272,7 +324,7 @@ function main(args)
 
     results = []
     for (k, (name, strategy)) in enumerate(selected)
-        elapsed = @elapsed (out, totals) = solve_cvrp(
+        elapsed = @elapsed (out, routes, totals) = solve_cvrp(
             inst; strategy, node_limit = opts[:node_limit], time_limit = opts[:time_limit],
             log_level = opts[:csv] ? 0 : opts[:log_level],
             cg_log_level = opts[:csv] ? 0 : opts[:cg_log_level],
@@ -281,6 +333,9 @@ function main(args)
             pricer_options(opts)...
         )
         print_report(opts, inst, out, totals, opts[:theta], elapsed, name; header = k == 1)
+        if routes !== nothing && !opts[:csv]
+            print_routes(inst, routes)
+        end
         push!(results, (name, out, elapsed))
     end
     if length(results) > 1 && !opts[:csv]

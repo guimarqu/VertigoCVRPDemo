@@ -47,7 +47,7 @@ function partition_value(inst::CVRPInstance, routes; integer)
     @variable(model, λ[eachindex(routes)] >= 0, integer = integer)
     @constraint(model, [i in customers(inst)],
         sum(λ[r] for r in eachindex(routes) if i in first(routes[r])) == 1)
-    @constraint(model, sum(λ) <= inst.fleet)
+    @constraint(model, inst.min_routes <= sum(λ) <= inst.max_routes)
     @objective(model, Min, sum(last(routes[r]) * λ[r] for r in eachindex(routes)))
     optimize!(model)
     return termination_status(model) == OPTIMAL ? objective_value(model) : nothing

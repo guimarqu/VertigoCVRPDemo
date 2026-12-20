@@ -6,7 +6,8 @@ using Vertigo
 # Vertex 1 is the depot, vertices 2, 3, ... are the customers (CVRPLIB order).
 struct CVRPInstance
     name::String
-    fleet::Int               # K, number of identical vehicles available
+    min_routes::Int          # a solution uses at least this number of identical vehicles
+    max_routes::Int          # and at most this one; both are K when K routes are imposed
     capacity::Float64        # Q, load that a vehicle can carry
     demand::Vector{Float64}  # d[i], load to deliver at vertex i (0 at the depot)
     dist::Matrix{Float64}    # c[i, j], cost of going from i to j, symmetric
@@ -28,13 +29,14 @@ function arcs(inst::CVRPInstance)
 end
 
 function build_model(inst::CVRPInstance)
-    C, A, c = customers(inst), arcs(inst), inst.dist
+    C, A = customers(inst), arcs(inst)
+    c, d, Q = inst.dist, inst.demand, inst.capacity
     into = Dict(i => [a for a in A if a[2] == i] for i in 1:length(inst.demand))
     out_of = Dict(i => [a for a in A if a[1] == i] for i in 1:length(inst.demand))
 
-    # The vehicles are identical: K holds one representative vehicle k, which the
-    # solution uses 0 to `fleet` times. x[k, a] is written for that vehicle.
-    K = identical(:vehicles, inst.fleet)
+    # The vehicles are identical: K holds one representative vehicle k, which stands for
+    # the `min_routes` to `max_routes` vehicles used. x[k, a] is written for one of them.
+    K = identical(:vehicles, inst.max_routes; lm = inst.min_routes)
 
     model = Model()
     @variable(model, x[k in K, a in A], Bin)    # vehicle k uses arc a = (i, j)
@@ -49,8 +51,10 @@ function build_model(inst::CVRPInstance)
         sum(x[k, a] for a in into[i]) == sum(x[k, a] for a in out_of[i]))
     # A vehicle that is used leaves the depot once.
     @constraint(model, depart[k in K], sum(x[k, a] for a in out_of[DEPOT]) == y[k])
-    # The capacity and the absence of subtours are not written here: the pricer
-    # (pricers/bucket_graph.jl) only builds paths from the depot that respect them.
+    # A vehicle carries at most Q.
+    @constraint(model, capacity[k in K], sum(d[a[2]] * x[k, a] for a in A) <= Q * y[k])
+    # Cycles that do not go through the depot are not excluded here: the pricer
+    # (pricers/bucket_graph.jl) builds paths from the depot, and never produces one.
     return model
 end
 
@@ -62,6 +66,7 @@ function decompose(model)
         y[k] => setup(k)             # 1 when the vehicle is used: carries its dual
         flow[k, _] => subproblem(k)
         depart[k] => subproblem(k)
+        capacity[k] => subproblem(k)
         cover[_] => master()
     end
     return decomposition
