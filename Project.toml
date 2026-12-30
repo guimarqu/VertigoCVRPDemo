@@ -1,4 +1,5 @@
 [deps]
+CVRPSEP_jll = "708e8d2e-5bbf-55cc-b455-510884a304cf"
 HiGHS = "87dc4568-4c63-4d18-b0c0-bb2238e4078b"
 JuMP = "4076af6c-e467-56ae-b986-b466b2749572"
 MathOptInterface = "b8f27783-ece8-5eb3-8dc8-9495eed66fee"
@@ -9,5 +10,6 @@ Vertigo = "e0077815-f5e2-4e39-962d-fa928ae7c9d1"
 Vertigo = {path = "../Vertigo"}
 
 [compat]
+CVRPSEP_jll = "0.1"
 HiGHS = "1.29"
 julia = "1.11"

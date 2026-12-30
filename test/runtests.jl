@@ -53,7 +53,7 @@ const A_N32_K5_OPTIMUM = [
     end
 end
 
-@testset "example of the README" begin
+@testset "example" begin
     inst = read_cvrp(EXAMPLE)
     reference = reference_values(inst)
     @test reference.lp ≈ 45 atol = 1e-9
@@ -173,7 +173,9 @@ end
 
 @testset "cuts are satisfied by an optimal solution" begin
     inst = read_cvrp(A_N32_K5)
-    graph = SupportGraph(inst, arcs(inst), @variable(Model(), [arcs(inst)]).data)
+    A = arcs(inst)
+    arc_vars = @variable(Model(), [A]).data
+    graph = SupportGraph(inst, A, arc_vars)
     flows = Dict{Tuple{Int,Int},Float64}()
     for route in A_N32_K5_OPTIMUM
         tour = [DEPOT; route; DEPOT]
@@ -182,9 +184,14 @@ end
         end
     end
     x = Dict(first(vars) => flows[e] for (e, vars) in graph.vars_of_edge if haskey(flows, e))
-    counts = Dict{Symbol,Int}()
-    @test isempty(separate(rounded_capacity_separator(graph, counts), x))
-    @test isempty(separate(kpath_separator(graph, counts), x))
+    root = Vertigo.NodeInfo{VariableRef}(0, 1, [])
+    families = cut_families(
+        inst, A, arc_vars;
+        capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = true
+    )
+    @testset "$(family.name)" for family in families
+        @test isempty(family.separator(x, root))
+    end
 
     rng = Random.Xoshiro(1)
     for size in 2:31, _ in 1:20

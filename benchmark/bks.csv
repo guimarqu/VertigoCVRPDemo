@@ -1,4 +1,4 @@
-instance,set,bks,optimal,lb,objective_convention,source,source_url,retrieved_on
+instance,set,value,proved,bound,objective_convention,source,source_url,retrieved_on
 A-n32-k5,A,784,true,784,EUC_2D distances rounded to the nearest integer; exactly 5 routes,CVRPLIB instance table and solution file,https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/4,2026-12-20
 A-n33-k5,A,661,true,661,EUC_2D distances rounded to the nearest integer; exactly 5 routes,CVRPLIB instance table and solution file,https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/5,2026-12-20
 A-n33-k6,A,742,true,742,EUC_2D distances rounded to the nearest integer; exactly 6 routes,CVRPLIB instance table and solution file,https://galgos.inf.puc-rio.br/cvrplib/index.php/en/download/bks/7,2026-12-20

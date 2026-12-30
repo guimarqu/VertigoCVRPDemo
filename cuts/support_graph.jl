@@ -1,4 +1,4 @@
-# What the two cut families share: the support graph of a master solution, the customer
+# What the separation of the k-path cuts needs: the support graph of a master solution, the customer
 # sets to test, and the cut x(δ(S)) >= 2 k(S).
 #
 # A set S of customers that needs at least k(S) vehicles is entered and left k(S) times:
@@ -178,19 +178,18 @@ function set_cut(g::SupportGraph, S, k)
 end
 
 """
-    set_separator(vehicles_needed, g, counts, family; max_cuts = 50) -> CustomCutSeparator
+    set_separator(vehicles_needed, g; max_cuts = 50) -> Function
 
-Separate `x(δ(S)) >= 2k` over the candidate sets, the most violated first.
+Return a separator for Vertigo, called as `separator(values, node)`, of the cuts
+`x(δ(S)) >= 2k` over the candidate sets, the most violated first.
 
 Inputs:
 - `vehicles_needed`: takes `S` and returns `k`, or `nothing` if the family has no cut for `S`
-- `counts`, `family`: the number of cuts found is added to `counts[family]`
 - `max_cuts`: number of cuts returned per call
 """
-function set_separator(vehicles_needed, g::SupportGraph, counts, family; max_cuts = 50)
+function set_separator(vehicles_needed, g::SupportGraph; max_cuts = 50)
     added = Set{Vector{Int}}()
-    counts[family] = 0
-    return CustomCutSeparator() do x
+    return function (x, _node)
         flows = edge_flows(g, x)
         violated = Tuple{Float64,Vector{Int},Int}[]
         for S in candidate_sets(g, flows)
@@ -205,7 +204,6 @@ function set_separator(vehicles_needed, g::SupportGraph, counts, family; max_cut
         sort!(violated; by = ((violation, S, _),) -> (-violation, S))
         selected = first(violated, max_cuts)
         union!(added, (S for (_, S, _) in selected))
-        counts[family] += length(selected)
         return [set_cut(g, S, k) for (_, S, k) in selected]
     end
 end

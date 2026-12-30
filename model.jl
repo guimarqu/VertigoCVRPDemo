@@ -1,7 +1,6 @@
-# The capacitated vehicle routing problem (CVRP): instance, JuMP model, decomposition.
+# The capacitated vehicle routing problem (CVRP): the instance and the JuMP model.
 
 using JuMP
-using Vertigo
 
 # Vertex 1 is the depot, vertices 2, 3, ... are the customers (CVRPLIB order).
 struct CVRPInstance
@@ -28,15 +27,28 @@ function arcs(inst::CVRPInstance)
     return A
 end
 
-function build_model(inst::CVRPInstance)
+"""
+    build_model(inst; K = 1:inst.max_routes) -> Model
+
+The complete model, without a solver. `K` is the set of vehicles.
+"""
+function build_model(inst::CVRPInstance; K = 1:inst.max_routes)
+    model = build_vehicle_model(inst, K)
+    link_vehicles!(model, inst)
+    return model
+end
+
+"""
+    build_vehicle_model(inst, K) -> Model
+
+Each vehicle of `K` leaves the depot, visits customers and comes back, with at most `Q` on board.
+Together, they visit every customer.
+"""
+function build_vehicle_model(inst::CVRPInstance, K)
     C, A = customers(inst), arcs(inst)
     c, d, Q = inst.dist, inst.demand, inst.capacity
     into = Dict(i => [a for a in A if a[2] == i] for i in 1:length(inst.demand))
     out_of = Dict(i => [a for a in A if a[1] == i] for i in 1:length(inst.demand))
-
-    # The vehicles are identical: K holds one representative vehicle k, which stands for
-    # the `min_routes` to `max_routes` vehicles used. x[k, a] is written for one of them.
-    K = identical(:vehicles, inst.max_routes; lm = inst.min_routes)
 
     model = Model()
     @variable(model, x[k in K, a in A], Bin)    # vehicle k uses arc a = (i, j)
@@ -53,21 +65,26 @@ function build_model(inst::CVRPInstance)
     @constraint(model, depart[k in K], sum(x[k, a] for a in out_of[DEPOT]) == y[k])
     # A vehicle carries at most Q.
     @constraint(model, capacity[k in K], sum(d[a[2]] * x[k, a] for a in A) <= Q * y[k])
-    # Cycles that do not go through the depot are not excluded here: the pricer
-    # (pricers/bucket_graph.jl) builds paths from the depot, and never produces one.
     return model
 end
 
-# One subproblem per vehicle: its solutions, the columns, are the routes. The master
-# chooses the routes that cover the customers.
-function decompose(model)
-    decomposition, _ = @dantzig_wolfe model begin
-        x[k, _] => subproblem(k)
-        y[k] => setup(k)             # 1 when the vehicle is used: carries its dual
-        flow[k, _] => subproblem(k)
-        depart[k] => subproblem(k)
-        capacity[k] => subproblem(k)
-        cover[_] => master()
-    end
-    return decomposition
+"""
+    link_vehicles!(model, inst)
+
+Add what the vehicles alone do not say: no cycle away from the depot, and enough routes.
+"""
+function link_vehicles!(model, inst::CVRPInstance)
+    C, A = customers(inst), arcs(inst)
+    d, Q = inst.demand, inst.capacity
+    x, y = model[:x], model[:y]
+    K = only(axes(y))
+
+    # Load of the vehicle that visits i, when it leaves i, if it picks up the demands.
+    @variable(model, d[i] <= load[i in C] <= Q)
+    # The load grows along a route. Demands are positive, so it cannot grow around a cycle.
+    @constraint(model, growth[(i, j) in A; i != DEPOT && j != DEPOT],
+        load[j] >= load[i] + d[j] - Q * (1 - sum(x[k, (i, j)] for k in K)))
+    # Some sets of CVRPLIB impose the number of routes.
+    @constraint(model, fleet, sum(y[k] for k in K) >= inst.min_routes)
+    return nothing
 end
