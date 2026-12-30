@@ -11,7 +11,7 @@ include("model.jl")
 include("decomposition.jl")
 
 # Public names of Vertigo that it does not export.
-using Vertigo: BPOutput, BranchCutPriceWorkspace, OracleQuery, run_branch_and_price
+using Vertigo: BranchCutPriceWorkspace, OracleQuery, run_branch_and_price
 
 include("pricers/bucket_graph.jl")
 include("pricers/initial_routes.jl")
@@ -20,7 +20,6 @@ include("cuts/kpath.jl")
 include("tools/read_instance.jl")
 include("tools/check_solution.jl")
 include("tools/merge_edge_variables.jl")
-include("tools/complete_runs.jl")
 
 # ── Node selection ────────────────────────────────────────────────────────────
 
@@ -82,7 +81,7 @@ end
 Solve `inst` by branch-cut-and-price.
 
 Returns:
-- the `BPOutput` of Vertigo, without a bound if the time ran out at the root;
+- the `BPOutput` of Vertigo;
 - the routes of its incumbent, which `check_solution` has accepted, or `nothing`;
 - the statistics of the pricing, the numbers of cuts and the times, summed over the whole search.
 
@@ -117,10 +116,8 @@ function solve_cvrp(
         decomposition, [arc_vars; model[:y][K]]
     )
 
-    branching_strategy = CompleteRuns(
-        strong_branching ? Vertigo.Branching.MultiPhaseStrongBranching() :
+    branching_strategy = strong_branching ? Vertigo.Branching.MultiPhaseStrongBranching() :
         Vertigo.Branching.MostFractionalBranching()
-    )
     config = BranchCutPriceConfig(;
         colgen = ColGenConfig(; silent = log_level == 0 && cg_log_level == 0, integer_objective),
         strategy, node_limit, time_limit, log_level, cg_log_level, rmp_heuristic,
@@ -131,8 +128,7 @@ function solve_cvrp(
         branching_strategy
     )
     workspace = BranchCutPriceWorkspace(decomposition, config)
-    seconds[:search] = @elapsed output =
-        proved_output(run_branch_and_price(workspace), branching_strategy, workspace)
+    seconds[:search] = @elapsed output = run_branch_and_price(workspace)
     routes = incumbent_routes(workspace, output.incumbent, decomposition, A, arc_vars)
     if routes !== nothing
         cost = check_solution(inst, routes)
@@ -143,6 +139,13 @@ function solve_cvrp(
     totals = merge(pricer.totals, cut_totals(output.cut_statistics),
         Dict(Symbol(part, :_s) => t for (part, t) in seconds))
     return output, routes, totals
+end
+
+# The value of the root LP, or `nothing` if the time limit cut the root: Vertigo then gives the
+# value over the columns found so far.
+function root_lp_of(output)
+    is_cut = output.status == Vertigo.TIME_LIMIT && output.nodes_explored <= 1
+    return is_cut ? nothing : output.root_lp_value
 end
 
 # `f`, with the time of its calls added to `seconds[part]`.
@@ -305,7 +308,7 @@ const CSV_HEADER = "name,type,n_verts,n_arcs,theta,cost,n_paths,ms,n_buckets,n_l
 function print_report(opts, inst, out, totals, theta, elapsed, strategy; header=true)
     t(k) = get(totals, k, 0.0)
     i(k) = round(Int, t(k))
-    root = out.root_lp_value
+    root = root_lp_of(out)
     if opts[:csv]
         header && println(CSV_HEADER)
         println(join([
@@ -392,7 +395,7 @@ function main(args)
             pricer_options(opts)...
         )
         if out.best_dual_bound == -Inf && !opts[:csv]
-            println("The time ran out at the root: no bound is proved, ignore the one of the log above.")
+            println("The time ran out at the root: no bound is proved.")
         end
         print_report(opts, inst, out, totals, opts[:theta], elapsed, name; header = k == 1)
         if routes !== nothing && !opts[:csv]

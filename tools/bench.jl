@@ -59,7 +59,7 @@ function root_bound(inst; options...)
     elapsed = @elapsed (output, _, _) = solve_cvrp(
         inst; node_limit = 1, integer_objective = false, rmp_heuristic = false, options...
     )
-    return output.status == Vertigo.TIME_LIMIT ? nothing : output.root_lp_value, elapsed
+    return root_lp_of(output), elapsed
 end
 
 # Share of the time limit given to each of the two root runs.
@@ -98,7 +98,7 @@ function measure(save, bks_row, published; time_limit, parallel)
         # `solve_cvrp` checks the routes.
         row[:time_s] = @elapsed (output, routes, _) = solve_cvrp(inst; time_limit, threads...)
         row[:status], row[:nodes] = string(output.status), output.nodes_explored
-        # No bound is proved when the time runs out at the root, see tools/complete_runs.jl.
+        # The bound is `-Inf` when none is proved.
         row[:dual_bound] = isfinite(output.best_dual_bound) ? output.best_dual_bound : nothing
         if routes !== nothing
             row[:primal_bound] = check_solution(inst, routes)
