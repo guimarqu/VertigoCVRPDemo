@@ -30,7 +30,7 @@ const ROOT = joinpath(@__DIR__, "..")
 const QUICK = ["A-n32-k5", "A-n33-k6", "A-n39-k5", "P-n23-k8", "P-n40-k5"]
 const COLUMNS = [
     :instance, :n, :m, :status, :time_s, :root_lp, :root_time_s, :dual_bound, :primal_bound,
-    :bks, :bks_optimal, :gap_pct, :gap_to_bks_pct, :nodes, :vertigo_commit, :julia_version, :cpu,
+    :bks, :bks_optimal, :gap_pct, :gap_to_bks_pct, :nodes, :vertigo_version, :julia_version, :cpu,
     :root_lp_no_cuts, :root_gap_no_cuts_pct, :root_gap_pct, :published_root, :published_root_gap_pct,
 ]
 
@@ -65,6 +65,16 @@ end
 # Share of the time limit given to each of the two root runs.
 const ROOT_SHARE = 0.25
 
+# The version of Vertigo that runs, with its commit when it is a local checkout.
+function vertigo_version()
+    version, folder = string(pkgversion(Vertigo)), pkgdir(Vertigo)
+    if ispath(joinpath(folder, ".git"))
+        commit = readchomp(`git -C $folder describe --always --dirty --exclude "*"`)
+        return "$version+$commit"
+    end
+    return version
+end
+
 # Measure one instance, in its own process. `save` is called with the row after each step.
 function measure(save, bks_row, published; time_limit, parallel)
     name, bks = bks_row[:instance], parse(Float64, bks_row[:value])
@@ -76,7 +86,7 @@ function measure(save, bks_row, published; time_limit, parallel)
         :m => inst.min_routes == inst.max_routes ? inst.max_routes : nothing,
         :status => "KILLED", :bks => bks, :bks_optimal => bks_row[:proved] == "true",
         :published_root => published, :published_root_gap_pct => root_gap(published),
-        :vertigo_commit => readchomp(`git -C $ROOT/../Vertigo rev-parse --short HEAD`),
+        :vertigo_version => vertigo_version(),
         :julia_version => string(VERSION), :cpu => first(Sys.cpu_info()).model,
     ))
     save(row)
