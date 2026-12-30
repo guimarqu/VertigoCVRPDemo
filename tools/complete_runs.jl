@@ -38,5 +38,6 @@ function proved_output(output, strategy::CompleteRuns, workspace)
     if strategy.root_done || time() < workspace.deadline
         return output
     end
-    return BPOutput(Vertigo.TIME_LIMIT, output.incumbent, -Inf, output.nodes_explored, nothing)
+    return BPOutput(Vertigo.TIME_LIMIT, output.incumbent, -Inf, output.nodes_explored, nothing,
+        output.cut_statistics)
 end

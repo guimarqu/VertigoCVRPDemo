@@ -2,15 +2,20 @@
 #
 #   julia --project=. run.jl instances/A-n32-k5.vrp
 
+using CVRPSEP_jll    # the library behind `CVRPSEPSeparator`
 using HiGHS
 using Random
 import MathOptInterface as MOI
 
 include("model.jl")
+include("decomposition.jl")
+
+# Public names of Vertigo that it does not export.
+using Vertigo: BPOutput, BranchCutPriceWorkspace, OracleQuery, run_branch_and_price
+
 include("pricers/bucket_graph.jl")
 include("pricers/initial_routes.jl")
 include("cuts/support_graph.jl")
-include("cuts/rounded_capacity.jl")
 include("cuts/kpath.jl")
 include("tools/read_instance.jl")
 include("tools/check_solution.jl")
@@ -36,22 +41,39 @@ node_strategies(seed::Integer) = [
 
 # ── Solve ─────────────────────────────────────────────────────────────────────
 
-# The separator of the families asked for, or `nothing`.
-function cut_separator(graph, counts; capacity_cuts, kpath_cuts)
-    families = AbstractCutSeparator[]
+# The cut families asked for. Vertigo separates all of them with the CVRPSEP library, except the
+# k-path cuts, which are an example of a separator written for a model.
+function cut_families(inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts)
+    arc_of = Dict(zip(arc_vars, A))
+    cvrpsep(name, inequality) = CutFamily(name, CVRPSEPSeparator(
+        inequality, arc_of, inst.demand, inst.capacity; depot = DEPOT, max_routes = inst.max_routes
+    ))
+    families = CutFamily[]
     if capacity_cuts
-        push!(families, rounded_capacity_separator(graph, counts))
+        push!(families, cvrpsep(:capacity, Vertigo.ROUNDED_CAPACITY))
     end
     if kpath_cuts
-        push!(families, kpath_separator(graph, counts))
+        push!(families, CutFamily(:kpath, kpath_separator(SupportGraph(inst, A, arc_vars))))
     end
-    if isempty(families)
-        return nothing
+    if more_cvrpsep_cuts
+        push!(families, cvrpsep(:framed, Vertigo.FRAMED_CAPACITY))
+        push!(families, cvrpsep(:comb, Vertigo.STRENGTHENED_COMB))
+        push!(families, cvrpsep(:multistar, Vertigo.MULTISTAR))
     end
-    return CustomCutSeparator() do x
-        counts[:cut_rounds] = get(counts, :cut_rounds, 0) + 1
-        return reduce(vcat, separate(family, x) for family in families)
+    return families
+end
+
+const CUT_FAMILIES = (:capacity, :kpath, :framed, :comb, :multistar)
+
+# Cuts added by each family, and what the separation cost.
+function cut_totals(cut_statistics)
+    totals = Dict{Symbol,Float64}()
+    for (family, statistics) in cut_statistics
+        totals[family] = statistics.cuts
+        totals[:separation_calls] = get(totals, :separation_calls, 0.0) + statistics.calls
+        totals[:separation_s] = get(totals, :separation_s, 0.0) + statistics.separation_time
     end
+    return totals
 end
 
 """
@@ -70,14 +92,15 @@ LP bound of the root, and not any value with the same rounding up.
 """
 function solve_cvrp(
     inst::CVRPInstance; strategy = Vertigo.TreeSearch.DualBoundBestFirstStrategy(),
-    edge_branching = true, capacity_cuts = true, kpath_cuts = true, cut_rounds = 20,
+    edge_branching = true, capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = false,
+    cut_rounds = 20,
     min_gap_improvement = 1e-4,
     node_limit = typemax(Int), time_limit = Inf, integer_objective = nothing,
     rmp_heuristic = true, strong_branching = false, log_level = 0, cg_log_level = 0, pricer_options...
 )
     seconds = Dict{Symbol,Float64}()    # time spent in each part
     seconds[:model] = @elapsed begin
-        model = build_model(inst)
+        model = build_representative_model(inst)
         set_optimizer(model, optimizer_with_attributes(HiGHS.Optimizer, "threads" => 1))
     end
     seconds[:decomposition] = @elapsed decomposition = decompose(model)
@@ -94,10 +117,6 @@ function solve_cvrp(
         decomposition, [arc_vars; model[:y][K]]
     )
 
-    counts = Dict{Symbol,Int}()
-    families = cut_separator(SupportGraph(inst, A, arc_vars), counts; capacity_cuts, kpath_cuts)
-    separator = families === nothing ? nothing :
-        CustomCutSeparator(timed(x -> separate(families, x), seconds, :separation))
     branching_strategy = CompleteRuns(
         strong_branching ? Vertigo.Branching.MultiPhaseStrongBranching() :
         Vertigo.Branching.MostFractionalBranching()
@@ -105,8 +124,10 @@ function solve_cvrp(
     config = BranchCutPriceConfig(;
         colgen = ColGenConfig(; silent = log_level == 0 && cg_log_level == 0, integer_objective),
         strategy, node_limit, time_limit, log_level, cg_log_level, rmp_heuristic,
-        rmp_time_limit = 10.0, separator,
-        max_cut_rounds = separator === nothing ? 0 : cut_rounds, min_gap_improvement,
+        rmp_time_limit = 10.0, max_cut_rounds = cut_rounds, min_gap_improvement,
+        cut_families = cut_families(
+            inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts
+        ),
         branching_strategy
     )
     workspace = BranchCutPriceWorkspace(decomposition, config)
@@ -119,7 +140,8 @@ function solve_cvrp(
             error("the routes cost $cost, Vertigo announces $(output.incumbent.obj_value)")
         end
     end
-    totals = merge(pricer.totals, counts, Dict(Symbol(part, :_s) => t for (part, t) in seconds))
+    totals = merge(pricer.totals, cut_totals(output.cut_statistics),
+        Dict(Symbol(part, :_s) => t for (part, t) in seconds))
     return output, routes, totals
 end
 
@@ -171,6 +193,7 @@ const CLI_OPTIONS = [
     :fleet => (0, "max routes; 0 = the convention of CVRPLIB for the set"),
     :capacity_cuts => (true, "separate rounded capacity cuts"),
     :kpath_cuts => (true, "separate k-path cuts, k(S) = bin-packing number of S (robust form)"),
+    :more_cvrpsep_cuts => (false, "separate framed capacity, strengthened comb and multistar cuts"),
     :cut_rounds => (20, "cut rounds per node"),
     :edge_branching => (true, "branch on edge flows x_ij + x_ji instead of directed arcs"),
     :strong_branching => (false, "probe the candidates before branching, not the most fractional one"),
@@ -296,8 +319,10 @@ function print_report(opts, inst, out, totals, theta, elapsed, strategy; header=
     end
     println("$(inst.name) [$strategy]: status=$(out.status) nodes=$(out.nodes_explored) root_lp=$root " *
         "primal=$(out.incumbent === nothing ? "-" : out.incumbent.obj_value) time=$(round(elapsed; digits = 2))s")
-    if haskey(totals, :cut_rounds)
-        println("  cuts: capacity=$(i(:capacity))  kpath=$(i(:kpath))  separation calls=$(i(:cut_rounds))")
+    if haskey(totals, :separation_calls)
+        families = filter(family -> haskey(totals, family), CUT_FAMILIES)
+        println("  cuts: ", join(("$family=$(i(family))" for family in families), "  "),
+            "  separation calls=$(i(:separation_calls))")
     end
     if opts[:stats]
         println("  pricing calls=$(i(:calls))  paths=$(i(:paths))")
@@ -361,6 +386,7 @@ function main(args)
             log_level = opts[:csv] ? 0 : opts[:log_level],
             cg_log_level = opts[:csv] ? 0 : opts[:cg_log_level],
             capacity_cuts = opts[:capacity_cuts], kpath_cuts = opts[:kpath_cuts],
+            more_cvrpsep_cuts = opts[:more_cvrpsep_cuts],
             cut_rounds = opts[:cut_rounds], edge_branching = opts[:edge_branching],
             strong_branching = opts[:strong_branching],
             pricer_options(opts)...

@@ -7,8 +7,8 @@
 # Reference: Kohl, Desrosiers, Madsen, Solomon, Soumis (1999), "2-path cuts for the vehicle
 # routing problem with time windows", Transportation Science 33(1).
 
-function kpath_separator(g::SupportGraph, counts)
-    return set_separator(g, counts, :kpath) do S
+function kpath_separator(g::SupportGraph)
+    return set_separator(g) do S
         k_capacity = capacity_bound(g, S)
         k = bin_packing_bound(g.demand[S], g.capacity, k_capacity)
         return k > k_capacity ? k : nothing

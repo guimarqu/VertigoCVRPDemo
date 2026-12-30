@@ -40,7 +40,7 @@ function read_csv(path)
     return [Dict(Symbol(k) => String(v) for (k, v) in zip(header, line)) for line in lines]
 end
 
-# The instances of a set, from bks.csv.
+# The instances of a set, from benchmark/bks.csv.
 function bench_instances(bks, set, x_max_n)
     if set == "quick"
         return QUICK
@@ -67,14 +67,14 @@ const ROOT_SHARE = 0.25
 
 # Measure one instance, in its own process. `save` is called with the row after each step.
 function measure(save, bks_row, published; time_limit, parallel)
-    name, bks = bks_row[:instance], parse(Float64, bks_row[:bks])
+    name, bks = bks_row[:instance], parse(Float64, bks_row[:value])
     inst = read_cvrp(joinpath(ROOT, "instances", bks_row[:set], "$name.vrp"))
     root_gap(bound) = bound === nothing ? nothing : -percent(bound, bks)
     row = Dict{Symbol,Any}(column => nothing for column in COLUMNS)
     merge!(row, Dict(
         :instance => name, :n => n_customers(inst),
         :m => inst.min_routes == inst.max_routes ? inst.max_routes : nothing,
-        :status => "KILLED", :bks => bks, :bks_optimal => bks_row[:optimal] == "true",
+        :status => "KILLED", :bks => bks, :bks_optimal => bks_row[:proved] == "true",
         :published_root => published, :published_root_gap_pct => root_gap(published),
         :vertigo_commit => readchomp(`git -C $ROOT/../Vertigo rev-parse --short HEAD`),
         :julia_version => string(VERSION), :cpu => first(Sys.cpu_info()).model,
@@ -168,7 +168,7 @@ function write_json(path, rows)
     write(path, "[\n", join(object.(rows), ",\n"), "\n]\n")
 end
 
-# The table of the README for one set.
+# The result table for one set.
 function print_table(rows)
     shown = [:instance, :bks, :root_lp_no_cuts, :root_lp, :published_root, :dual_bound,
         :primal_bound, :gap_pct, :nodes, :status, :time_s]
@@ -207,7 +207,7 @@ end
 
 function bench(args)
     options = bench_options(args)
-    bks = Dict(row[:instance] => row for row in read_csv(joinpath(ROOT, "instances", "bks.csv")))
+    bks = Dict(row[:instance] => row for row in read_csv(joinpath(ROOT, "benchmark", "bks.csv")))
     time_limit = parse(Float64, get(options, "time-limit", options["set"] == "full" ? "3600" : "100"))
     if haskey(options, "worker")
         published = Dict(

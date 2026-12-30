@@ -5,3 +5,5 @@ deps/build/
 results/
 scratch/
 instances/[ABEFMPX]/
+benchmark/instances/
+!benchmark/reference/Manifest.toml
