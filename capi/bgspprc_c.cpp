@@ -1,7 +1,7 @@
 // C shim over the header-only bucket-graph-spprc library (upstream has no C API),
 // written to match the
 // calls of bgspprc_c.jl (bgs_create, bgs_solve, bgs_path_info, bgs_path_copy,
-// bgs_get_stats, bgs_version, bgs_last_error, bgs_destroy).
+// bgs_get_stats, bgs_set_subset_row_cuts, bgs_version, bgs_last_error, bgs_destroy).
 //
 // Mirrors cli/main.cpp: Solver<NgPack|EmptyPack, StdThread|Sequential>,
 // optional per-vertex auto steps, build(), set_stage(start stage), solve().
@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,7 @@ struct bgs_options {
     int32_t auto_steps;
     int32_t parallel;
     int32_t parallel_bidir;
+    int32_t subset_row;  // labels carry the state of the subset-row cuts
 };
 
 struct bgs_stats {
@@ -130,6 +132,11 @@ struct SolverImpl final : AnySolver {
 
 using NgPack = ResourcePack<NgPathResource>;
 
+// With full memory, each subset-row cut takes one bit of every label.
+constexpr std::size_t kCutWords = 4;
+using CutData = BasicR1CData<kCutWords>;
+using NgCutPack = ResourcePack<NgPathResource, BasicR1CView<kCutWords>>;
+
 struct Handle {
     // Owned copies of the problem data: ProblemView only borrows.
     std::vector<int> from, to;
@@ -137,6 +144,7 @@ struct Handle {
     std::vector<std::vector<double>> ares, lb, ub;
     std::vector<const double*> ares_p, lb_p, ub_p;
     std::vector<std::vector<int>> ng;  // empty: no ng-path resource
+    CutData cuts;                      // borrowed by the solver
     ProblemView pv;
     bgs_options opts;
 
@@ -158,8 +166,17 @@ struct Handle {
             };
             return so;
         };
+        if (opts.subset_row != 0 && ng.empty()) {
+            throw std::invalid_argument("subset-row cuts need ng-neighbourhoods");
+        }
         if (!ng.empty()) {
             NgPathResource res(pv.n_vertices, pv.n_arcs, pv.arc_from, pv.arc_to, ng);
+            if (opts.subset_row != 0) {
+                return std::make_unique<SolverImpl<NgCutPack, Exec>>(
+                    pv, NgCutPack(std::move(res), BasicR1CView<kCutWords>(cuts)),
+                    so_for.template operator()<NgCutPack>(), opts.auto_steps != 0, stage,
+                    costs.data());
+            }
             return std::make_unique<SolverImpl<NgPack, Exec>>(
                 pv, make_resource_pack(std::move(res)), so_for.template operator()<NgPack>(),
                 opts.auto_steps != 0, stage, costs.data());
@@ -243,6 +260,30 @@ void* bgs_create(int32_t n_vertices, int32_t source, int32_t sink, int32_t n_arc
 }
 
 void bgs_destroy(void* s) { delete static_cast<Handle*>(s); }
+
+// Replaces the subset-row cuts that the next solves charge. Cut c is on the vertices
+// vertices[3c], vertices[3c + 1] and vertices[3c + 2], with full memory: a path pays
+// -duals[c] * floor(visits to these vertices / 2). The duals are <= 0.
+int bgs_set_subset_row_cuts(void* s, int32_t n_cuts, const int32_t* vertices,
+                            const double* duals) {
+    auto* h = static_cast<Handle*>(s);
+    return guarded([&] {
+        if (h->opts.subset_row == 0) {
+            throw std::logic_error("the solver was created without subset-row cuts");
+        }
+        std::vector<int> everywhere(h->pv.n_vertices);
+        std::iota(everywhere.begin(), everywhere.end(), 0);
+        std::vector<R1VertexCut> cuts;
+        for (int c = 0; c < n_cuts; ++c) {
+            const int32_t* v = vertices + 3 * static_cast<size_t>(c);
+            cuts.push_back({.coefficients = {{v[0], 1}, {v[1], 1}, {v[2], 1}},
+                            .denominator = 2,
+                            .memory = everywhere,
+                            .dual = duals[c]});
+        }
+        h->cuts.set_cuts(std::span<const R1VertexCut>(cuts), h->pv);
+    });
+}
 
 int bgs_solve(void* s, const double* arc_costs, double theta, int32_t* n_paths, int32_t* exact) {
     auto* h = static_cast<Handle*>(s);

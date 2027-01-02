@@ -13,6 +13,7 @@ include("decomposition.jl")
 # Public names of Vertigo that it does not export.
 using Vertigo: BranchCutPriceWorkspace, OracleQuery, run_branch_and_price
 
+include("cuts/subset_row.jl")
 include("pricers/bucket_graph.jl")
 include("pricers/initial_routes.jl")
 include("cuts/support_graph.jl")
@@ -41,8 +42,12 @@ node_strategies(seed::Integer) = [
 # ── Solve ─────────────────────────────────────────────────────────────────────
 
 # The cut families asked for. Vertigo separates all of them with the CVRPSEP library, except the
-# k-path cuts, which are an example of a separator written for a model.
-function cut_families(inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts)
+# k-path cuts and the subset-row cuts, whose separators are written here. The subset-row cuts make
+# the pricing harder: they wait until no other family finds useful cuts.
+function cut_families(
+    inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts, subset_row_cuts,
+    subset_row_per_round
+)
     arc_of = Dict(zip(arc_vars, A))
     cvrpsep(name, inequality) = CutFamily(name, CVRPSEPSeparator(
         inequality, arc_of, inst.demand, inst.capacity; depot = DEPOT, max_routes = inst.max_routes
@@ -59,10 +64,16 @@ function cut_families(inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep
         push!(families, cvrpsep(:comb, Vertigo.STRENGTHENED_COMB))
         push!(families, cvrpsep(:multistar, Vertigo.MULTISTAR))
     end
+    if subset_row_cuts
+        push!(families, CutFamily(
+            :subset_row, subset_row_separator(inst);
+            level = 2, max_cuts_per_round = subset_row_per_round, cut_type = SubsetRow
+        ))
+    end
     return families
 end
 
-const CUT_FAMILIES = (:capacity, :kpath, :framed, :comb, :multistar)
+const CUT_FAMILIES = (:capacity, :kpath, :framed, :comb, :multistar, :subset_row)
 
 # Cuts added by each family, and what the separation cost.
 function cut_totals(cut_statistics)
@@ -92,7 +103,7 @@ LP bound of the root, and not any value with the same rounding up.
 function solve_cvrp(
     inst::CVRPInstance; strategy = Vertigo.TreeSearch.DualBoundBestFirstStrategy(),
     edge_branching = true, capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = false,
-    cut_rounds = 20,
+    subset_row_cuts = false, subset_row_per_round = 30, cut_rounds = 20,
     min_gap_improvement = 1e-4,
     node_limit = typemax(Int), time_limit = Inf, integer_objective = nothing,
     rmp_heuristic = true, strong_branching = false, log_level = 0, cg_log_level = 0, pricer_options...
@@ -110,7 +121,7 @@ function solve_cvrp(
     if edge_branching
         merge_edge_variables!(decomposition, A, arc_vars)
     end
-    pricer = RoutePricer(inst, A; first_routes = initial_routes(inst), pricer_options...)
+    pricer = RoutePricer(inst, A; first_routes = initial_routes(inst), subset_row_cuts, pricer_options...)
     set_pricer!(
         timed(query -> price_routes(pricer, query), seconds, :pricing),
         decomposition, [arc_vars; model[:y][K]]
@@ -123,7 +134,8 @@ function solve_cvrp(
         strategy, node_limit, time_limit, log_level, cg_log_level, rmp_heuristic,
         rmp_time_limit = 10.0, max_cut_rounds = cut_rounds, min_gap_improvement,
         cut_families = cut_families(
-            inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts
+            inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts, subset_row_cuts,
+            subset_row_per_round
         ),
         branching_strategy
     )
@@ -197,6 +209,8 @@ const CLI_OPTIONS = [
     :capacity_cuts => (true, "separate rounded capacity cuts"),
     :kpath_cuts => (true, "separate k-path cuts, k(S) = bin-packing number of S (robust form)"),
     :more_cvrpsep_cuts => (false, "separate framed capacity, strengthened comb and multistar cuts"),
+    :subset_row_cuts => (false, "separate subset-row cuts on three customers, which the pricer charges"),
+    :subset_row_per_round => (30, "subset-row cuts added per round, the most violated first"),
     :cut_rounds => (20, "cut rounds per node"),
     :edge_branching => (true, "branch on edge flows x_ij + x_ji instead of directed arcs"),
     :strong_branching => (false, "probe the candidates before branching, not the most fractional one"),
@@ -389,6 +403,8 @@ function main(args)
             log_level = opts[:csv] ? 0 : opts[:log_level],
             cg_log_level = opts[:csv] ? 0 : opts[:cg_log_level],
             capacity_cuts = opts[:capacity_cuts], kpath_cuts = opts[:kpath_cuts],
+            subset_row_cuts = opts[:subset_row_cuts],
+            subset_row_per_round = opts[:subset_row_per_round],
             more_cvrpsep_cuts = opts[:more_cvrpsep_cuts],
             cut_rounds = opts[:cut_rounds], edge_branching = opts[:edge_branching],
             strong_branching = opts[:strong_branching],
