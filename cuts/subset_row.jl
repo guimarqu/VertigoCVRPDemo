@@ -16,6 +16,9 @@ function Vertigo.non_robust_cut_coefficient(cut::SubsetRow, visits)
     return sum(get(visits, i, 0) for i in cut.customers) ÷ 2
 end
 
+# Two routes with the same arcs visit the same customers.
+Vertigo.is_same_column(::Type{SubsetRow}, _visits, _other) = true
+
 # Every set of three customers: Vertigo keeps the cuts that the master solution violates.
 function subset_row_separator(inst::CVRPInstance)
     C = customers(inst)
@@ -23,5 +26,5 @@ function subset_row_separator(inst::CVRPInstance)
         NonRobustCut(SubsetRow((i, j, k)), MOI.LessThan(1.0))
         for i in C for j in C for k in C if i < j < k
     ]
-    return (_values, _node) -> cuts
+    return (_columns, _node) -> cuts
 end
