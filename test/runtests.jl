@@ -113,6 +113,9 @@ function cheapest_route_mip(inst, A, arc_cost, route_cost)
     return objective_value(mip)
 end
 
+# The value of a route at the given costs, without the cuts.
+route_value(costs, route) = sum(costs[i] * v for (i, v) in Vertigo.sparse_solution(route))
+
 @testset "pricer against a MIP, random costs" begin
     inst = read_cvrp(A_N32_K5; customers = 8)
     A = arcs(inst)
@@ -127,11 +130,80 @@ end
         # With every customer in every neighbourhood, the ng-routes are elementary.
         answer = price_routes(RoutePricer(inst, A; ng = 8), query)
         @test answer.bound ≈ optimum atol = 1e-6
-        @test minimum(sum(query.costs .* s) for s in answer.solutions) ≈ optimum atol = 1e-6
+        @test minimum(route_value(query.costs, r) for r in answer.solutions) ≈ optimum atol = 1e-6
         # Fewer neighbours give a relaxation.
         @test price_routes(RoutePricer(inst, A; ng = 2), query).bound <= optimum + 1e-6
     end
     @test isempty(price_routes(RoutePricer(inst, A), OracleQuery(ones(length(A) + 1), MOI.MIN_SENSE)).solutions)
+end
+
+# Every elementary route of `inst`, as its customers in the order of the visits.
+function all_routes(inst)
+    routes = Vector{Int}[]
+    function extend(route, load)
+        for i in setdiff(customers(inst), route)
+            if load + inst.demand[i] <= inst.capacity
+                push!(routes, [route; i])
+                extend([route; i], load + inst.demand[i])
+            end
+        end
+    end
+    extend(Int[], 0.0)
+    return routes
+end
+
+@testset "subset-row cuts" begin
+    @testset "coefficient" begin
+        cut = SubsetRow((2, 4, 5))
+        for (visited, expected) in [([3], 0), ([2, 3], 0), ([2, 4], 1), ([5, 3, 4, 2], 1), ([2, 3, 2], 1),
+                ([2, 4, 2, 5], 2)]
+            view = Vertigo.column_repr_for_non_robust_cut(SubsetRow, Route(visited, Int[], nothing))
+            @test Vertigo.non_robust_cut_coefficient(cut, view) == expected
+        end
+        # An arc used twice counts twice.
+        @test Dict(Vertigo.sparse_solution(Route([2, 3, 2], [1, 7, 1], nothing))) == Dict(1 => 2.0, 7 => 1.0)
+    end
+
+    # With every customer in every neighbourhood, the ng-routes are elementary.
+    @testset "pricer against the enumeration, bidirectional = $bidirectional" for bidirectional in (true, false)
+        inst = read_cvrp(A_N32_K5; customers = 6)
+        A = arcs(inst)
+        costs = [[inst.dist[a...] - 50 for a in A]; 0.0]
+        pricer = RoutePricer(inst, A; ng = 6, subset_row_cuts = true, bidirectional)
+        value(route, cuts) = sum(inst.dist[a...] - 50 for a in zip([DEPOT; route], [route; DEPOT])) -
+            sum(σ * (count(in(cut.customers), route) ÷ 2) for (cut, σ) in cuts; init = 0.0)
+        optima = map([
+            Tuple{SubsetRow,Float64}[],
+            [(SubsetRow((2, 3, 4)), -10.0)],
+            [(SubsetRow((2, 3, 4)), -30.0), (SubsetRow((4, 5, 6)), -20.0), (SubsetRow((2, 6, 7)), -45.0)],
+        ]) do cuts
+            query = OracleQuery(costs, MOI.MIN_SENSE, Dict{DataType,Any}(SubsetRow => cuts))
+            optimum = minimum(value(route, cuts) for route in all_routes(inst))
+            answer = price_routes(pricer, query)
+            @test answer.bound ≈ optimum atol = 1e-6
+            @test all(isapprox(r.reduced_cost, value(r.customers, cuts); atol = 1e-6) for r in answer.solutions)
+            optimum
+        end
+        # The cuts change the best route: the pricer has to see them.
+        @test optima[1] < optima[3]
+    end
+
+    @testset "$n customers" for (n, fleet, optimum) in [(12, 2, 416), (16, 3, 509)]
+        inst = read_cvrp(A_N32_K5; customers = n, fleet)
+        # The optimum without the cuts, and a root bound below it.
+        output, _, _ = solve_cvrp(inst; capacity_cuts = false, kpath_cuts = false)
+        @test output.status == Vertigo.OPTIMAL
+        @test output.incumbent.obj_value ≈ optimum atol = 1e-6
+        @test output.root_lp_value < optimum - 1
+        # They close the gap.
+        output, _, totals = solve_cvrp(
+            inst; capacity_cuts = false, kpath_cuts = false, subset_row_cuts = true
+        )
+        @test output.status == Vertigo.OPTIMAL
+        @test output.incumbent.obj_value ≈ optimum atol = 1e-6
+        @test output.root_lp_value ≈ optimum atol = 1e-6
+        @test totals[:subset_row] > 0
+    end
 end
 
 # A run cut by the time limit must not claim anything false, wherever the cut falls.
@@ -166,7 +238,7 @@ end
     query = OracleQuery(zeros(length(A) + 1), MOI.MIN_SENSE)
     answer = price_routes(pricer, query)
     @test answer.bound == -Inf
-    @test [sum(inst.dist[a...] * v for (a, v) in zip(A, s)) for s in answer.solutions] ==
+    @test [route_value([[inst.dist[a...] for a in A]; 0.0], r) for r in answer.solutions] ==
         [route_cost(inst, [2, 3]), route_cost(inst, [4])]
     @test isempty(price_routes(pricer, query).solutions)    # then it solves the problem
 end
@@ -187,7 +259,8 @@ end
     root = Vertigo.NodeInfo{VariableRef}(0, 1, [])
     families = cut_families(
         inst, A, arc_vars;
-        capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = true
+        capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = true,
+        subset_row_cuts = false, subset_row_per_round = 1
     )
     @testset "$(family.name)" for family in families
         @test isempty(family.separator(x, root))

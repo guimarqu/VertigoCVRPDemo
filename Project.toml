@@ -6,6 +6,9 @@ MathOptInterface = "b8f27783-ece8-5eb3-8dc8-9495eed66fee"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Vertigo = "e0077815-f5e2-4e39-962d-fa928ae7c9d1"
 
+[sources]
+Vertigo = {rev = "8d7c5b9dcfbabb6c66d4401d9bcb5728424a1d32", url = "https://github.com/guimarqu/Vertigo.jl.git"}
+
 [compat]
 CVRPSEP_jll = "0.1"
 HiGHS = "1.29"

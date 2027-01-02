@@ -33,6 +33,7 @@ struct Options
     auto_steps::Int32
     parallel::Int32
     parallel_bidir::Int32
+    subset_row::Int32
 end
 
 # Stage names of `bgs_stage`, in order.
@@ -52,7 +53,7 @@ end
     Solver(; n_vertices, source, sink, arc_from, arc_to, arc_cost, arc_resource,
              vertex_lb, vertex_ub, n_main = 1, ng = nothing, bucket_steps = (10.0, 1.0),
              xi = 25.0, max_paths = 1, bidirectional = true, stage = :exact, auto_steps = false,
-             parallel = false, parallel_bidir = false)
+             parallel = false, parallel_bidir = false, subset_row = false)
 
 Build a bucket-graph solver. Vertices are 1-based; `arc_resource[r][a]` and
 `vertex_lb[r][v]`, `vertex_ub[r][v]` give resource `r`, the first `n_main` of which
@@ -60,11 +61,13 @@ span the bucket grid. `ng[v]` lists the ng-neighbours of `v` (at most 31). Witho
 elementarity is not enforced. A bucket step `<= 0` is derived from `xi`, the maximum number of buckets
 per vertex (BG2021 §6.3): `range / xi`, rounded to 0.1. The keyword defaults are those of `bgspprc-solve`, but for the threads; `stage` is the
 stage the solver starts in (`:heuristic1`, `:heuristic2` or `:exact`), after which it progresses by itself.
+With `subset_row`, which needs `ng`, `set_subset_row_cuts!` gives the cuts to charge.
 """
 function Solver(;
         n_vertices, source, sink, arc_from, arc_to, arc_cost, arc_resource, vertex_lb, vertex_ub,
         n_main = 1, ng = nothing, bucket_steps = (10.0, 1.0), xi = 25.0, max_paths = 1, bidirectional = true,
-        stage = :exact, auto_steps = false, parallel = false, parallel_bidir = false
+        stage = :exact, auto_steps = false, parallel = false, parallel_bidir = false,
+        subset_row = false
     )
     n_arcs, n_res = length(arc_from), length(arc_resource)
     from = Int32.(arc_from .- 1)
@@ -81,7 +84,8 @@ function Solver(;
     stage_id = findfirst(==(Symbol(stage)), STAGES)
     stage_id === nothing && error("stage must be one of $STAGES, got $stage")
     opts = Options(
-        bucket_steps[1], bucket_steps[2], xi, max_paths, bidirectional, stage_id - 1, auto_steps, parallel, parallel_bidir
+        bucket_steps[1], bucket_steps[2], xi, max_paths, bidirectional, stage_id - 1, auto_steps, parallel, parallel_bidir,
+        subset_row
     )
     ptr = GC.@preserve from to cost ares lb ub ng_off ng_nbr begin
         @ccall LIB.bgs_create(
@@ -103,6 +107,21 @@ function destroy!(s::Solver)
         s.ptr = C_NULL
     end
     return nothing
+end
+
+"""
+    set_subset_row_cuts!(s, triples, duals)
+
+Replace the subset-row cuts that the next calls to `solve!` charge: a path pays `-duals[c]` each
+second time it visits one of the three vertices of `triples[c]`. The duals are at most 0, and
+at most 256 cuts fit in a label.
+"""
+function set_subset_row_cuts!(s::Solver, triples, duals)
+    vertices = Int32[v - 1 for triple in triples for v in triple]
+    status = @ccall LIB.bgs_set_subset_row_cuts(
+        s.ptr::Ptr{Cvoid}, length(triples)::Int32, vertices::Ptr{Int32}, duals::Ptr{Cdouble}
+    )::Cint
+    return check(status, "bgs_set_subset_row_cuts")
 end
 
 """
@@ -169,6 +188,35 @@ end
 
 end # module
 
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+# What the pricer returns to Vertigo.
+struct Route
+    customers::Vector{Int}                  # in the order of the visits
+    variables::Vector{Int}                  # positions in the costs: the arcs, then `y`
+    reduced_cost::Union{Nothing,Float64}    # `nothing`: Vertigo computes it
+end
+
+Vertigo.pricer_reduced_cost(route::Route) = route.reduced_cost
+
+# An ng-route can use an arc twice.
+function Vertigo.sparse_solution(route::Route)
+    values = Dict{Int,Float64}()
+    for i in route.variables
+        values[i] = get(values, i, 0.0) + 1
+    end
+    return collect(values)
+end
+
+# The number of visits to each vertex.
+function Vertigo.column_repr_for_non_robust_cut(::Type{SubsetRow}, route::Route)
+    visits = zeros(Int, maximum(route.customers))
+    for i in route.customers
+        visits[i] += 1
+    end
+    return visits
+end
+
 # ── Pricing function ──────────────────────────────────────────────────────────
 
 # What pricing needs: the bucket graph, and the statistics it collects.
@@ -177,7 +225,8 @@ struct RoutePricer
     depot_arcs::Vector{Int}         # positions of the arcs that leave the depot: a route uses one
     threshold::Float64              # only routes with a reduced cost below it are returned
     totals::Dict{Symbol,Float64}    # solver statistics summed over all pricing calls
-    first_answer::Vector{Vector{Float64}}    # columns of the first call, see initial_routes.jl
+    first_answer::Vector{Route}     # routes of the first call, see initial_routes.jl
+    subset_row_cuts::Bool           # whether the duals of these cuts are charged
 end
 
 # The `ng` closest customers of v (itself included), by distance.
@@ -197,10 +246,11 @@ Inputs:
 - `max_paths`: number of routes returned per call, 0 for all
 - `theta`: only routes with a reduced cost below it are returned
 - `first_routes`: routes that the first call returns, instead of solving the problem
+- `subset_row_cuts`: whether the queries have cuts of type `SubsetRow`
 - `options`: those of `BGSPPRCC.Solver`
 """
 function RoutePricer(inst::CVRPInstance, arcs; ng = 8, max_paths = 100, theta = -1.0e-6,
-        first_routes = Vector{Int}[], options...)
+        first_routes = Vector{Int}[], subset_row_cuts = false, options...)
     # The bucket graph wants paths: the arcs back to the depot go to a copy of it, the sink.
     sink = length(inst.demand) + 1
     neighbourhoods = [v in customers(inst) ? ng_neighbors(inst, v, ng) : [v] for v in 1:sink]
@@ -212,25 +262,20 @@ function RoutePricer(inst::CVRPInstance, arcs; ng = 8, max_paths = 100, theta = 
         # The load is the only resource: it grows by the demand of the vertex entered.
         arc_resource = [[inst.demand[j] for (_, j) in arcs]],
         vertex_lb = [zeros(sink)], vertex_ub = [fill(inst.capacity, sink)],
-        ng = ng > 0 ? neighbourhoods : nothing, max_paths, options...
+        ng = ng > 0 ? neighbourhoods : nothing, max_paths, subset_row = subset_row_cuts, options...
     )
     totals = Dict{Symbol,Float64}(:n_verts => sink, :n_arcs => length(arcs))
     return RoutePricer(
-        solver, findall(a -> a[1] == DEPOT, arcs), theta, totals, _route_columns(inst, arcs, first_routes)
+        solver, findall(a -> a[1] == DEPOT, arcs), theta, totals,
+        _first_answer(arcs, first_routes), subset_row_cuts
     )
 end
 
-# Values of the arcs, then of `y`, for each route.
-function _route_columns(inst, arcs, routes)
+function _first_answer(arcs, routes)
     position = Dict(a => k for (k, a) in enumerate(arcs))
     return map(routes) do route
-        values = zeros(length(arcs) + 1)
-        tour = [DEPOT; route; DEPOT]
-        for a in zip(tour[1:end-1], tour[2:end])
-            values[position[a]] = 1.0
-        end
-        values[end] = 1.0
-        return values
+        tour = zip([DEPOT; route], [route; DEPOT])
+        return Route(route, [[position[a] for a in tour]; length(arcs) + 1], nothing)
     end
 end
 
@@ -257,13 +302,19 @@ end
     price_routes(pricer, query) -> OracleAnswer
 
 Find routes of negative reduced cost. `query.costs` holds the reduced costs of the arcs,
-followed by the one of `y`, and so do the solutions returned.
+followed by the one of `y`.
 """
 function price_routes(pricer::RoutePricer, query::OracleQuery)
     if !isempty(pricer.first_answer)
-        columns = copy(pricer.first_answer)
+        routes = copy(pricer.first_answer)
         empty!(pricer.first_answer)
-        return OracleAnswer(columns, -Inf)    # heuristic: no bound
+        return OracleAnswer(routes, -Inf)    # heuristic: no bound
+    end
+    if pricer.subset_row_cuts
+        cuts = Vertigo.active_cuts(query, SubsetRow)
+        BGSPPRCC.set_subset_row_cuts!(
+            pricer.solver, [cut.customers for (cut, _) in cuts], Float64[σ for (_, σ) in cuts]
+        )
     end
 
     # The cost of `y` is paid once per route, on its departure from the depot. It holds the
@@ -279,16 +330,12 @@ function price_routes(pricer::RoutePricer, query::OracleQuery)
         end
     end
 
-    solutions = map(paths) do path
-        values = zeros(length(query.costs))
-        for a in path.arcs
-            values[a] += 1.0    # an ng-route can use an arc twice
-        end
-        values[end] = 1.0
-        return values
-    end
+    routes = [
+        Route(path.vertices[2:end-1], [path.arcs; length(query.costs)], path.reduced_cost)
+        for path in paths
+    ]
     # Only the exact stage proves optimality: with no route below θ, θ is a valid lower bound
     # and otherwise the best route is the optimum. A heuristic stage gives columns, no bound.
     best = minimum((path.reduced_cost for path in paths); init = pricer.threshold)
-    return OracleAnswer(solutions, exact ? best : -Inf)
+    return OracleAnswer(routes, exact ? best : -Inf)
 end
