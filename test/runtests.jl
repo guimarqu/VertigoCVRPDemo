@@ -153,15 +153,42 @@ function all_routes(inst)
 end
 
 @testset "subset-row cuts" begin
+    memory(vertices) = BitVector(v in vertices for v in 1:7)
+    full_memory = memory(2:7)
+
     @testset "coefficient" begin
-        cut = SubsetRow((2, 4, 5))
-        for (visited, expected) in [([3], 0), ([2, 3], 0), ([2, 4], 1), ([5, 3, 4, 2], 1), ([2, 3, 2], 1),
-                ([2, 4, 2, 5], 2)]
-            view = Vertigo.column_repr_for_non_robust_cut(SubsetRow, Route(visited, Int[], nothing))
+        for (route, M, expected) in [
+                ([3], 2:7, 0), ([2, 3], 2:7, 0), ([2, 4], 2:7, 1), ([5, 3, 4, 2], 2:7, 1),
+                ([2, 3, 2], 2:7, 1), ([2, 4, 2, 5], 2:7, 2),
+                # Customer 3 is out of the memory: the count starts again after it.
+                ([2, 3, 4], [2, 4, 5], 0), ([2, 4, 3, 5], [2, 4, 5], 1),
+                ([2, 3, 4, 5], [2, 4, 5], 1), ([2, 3, 4], [2, 3, 4, 5], 1)]
+            cut = SubsetRow((2, 4, 5), memory(M))
+            view = Vertigo.column_repr_for_non_robust_cut(SubsetRow, Route(route, Int[], nothing))
             @test Vertigo.non_robust_cut_coefficient(cut, view) == expected
         end
         # An arc used twice counts twice.
         @test Dict(Vertigo.sparse_solution(Route([2, 3, 2], [1, 7, 1], nothing))) == Dict(1 => 2.0, 7 => 1.0)
+    end
+
+    @testset "small memory" begin
+        S = (2, 4, 5)
+        # Customer 3 is between two visits to S, customers 6 and 7 are not.
+        @test findall(_small_memory(S, [[6, 2, 3, 4, 7], [7, 5, 6]], 7)) == [2, 3, 4, 5]
+        # Two of the three visits are enough: 4 and 5, which need no other customer.
+        @test findall(_small_memory(S, [[2, 3, 4, 5]], 7)) == [2, 4, 5]
+    end
+
+    @testset "separator" begin
+        inst = read_cvrp(A_N32_K5; customers = 6)
+        root = Vertigo.NodeInfo{VariableRef}(0, 1, [])
+        # Each pair of 2, 3, 4 at 1/2: the activity of the cut on them is 3/2.
+        columns = [([2, 3], 0.5), ([3, 4], 0.5), ([2, 6, 4], 0.5), ([5, 7], 1.0)]
+        for (limited_memory, M) in [(true, [2, 3, 4, 6]), (false, 1:7)]
+            cut = only(subset_row_separator(inst; limited_memory)(columns, root)).cut
+            @test cut.customers == (2, 3, 4)
+            @test findall(cut.memory) == M
+        end
     end
 
     # With every customer in every neighbourhood, the ng-routes are elementary.
@@ -171,11 +198,12 @@ end
         costs = [[inst.dist[a...] - 50 for a in A]; 0.0]
         pricer = RoutePricer(inst, A; ng = 6, subset_row_cuts = true, bidirectional)
         value(route, cuts) = sum(inst.dist[a...] - 50 for a in zip([DEPOT; route], [route; DEPOT])) -
-            sum(σ * (count(in(cut.customers), route) ÷ 2) for (cut, σ) in cuts; init = 0.0)
+            sum(σ * Vertigo.non_robust_cut_coefficient(cut, route) for (cut, σ) in cuts; init = 0.0)
+        duals = [((2, 3, 4), -30.0), ((4, 5, 6), -20.0), ((2, 6, 7), -45.0)]
         optima = map([
             Tuple{SubsetRow,Float64}[],
-            [(SubsetRow((2, 3, 4)), -10.0)],
-            [(SubsetRow((2, 3, 4)), -30.0), (SubsetRow((4, 5, 6)), -20.0), (SubsetRow((2, 6, 7)), -45.0)],
+            [(SubsetRow(S, memory(S)), σ) for (S, σ) in duals],
+            [(SubsetRow(S, full_memory), σ) for (S, σ) in duals],
         ]) do cuts
             query = OracleQuery(costs, MOI.MIN_SENSE, Dict{DataType,Any}(SubsetRow => cuts))
             optimum = minimum(value(route, cuts) for route in all_routes(inst))
@@ -184,8 +212,8 @@ end
             @test all(isapprox(r.reduced_cost, value(r.customers, cuts); atol = 1e-6) for r in answer.solutions)
             optimum
         end
-        # The cuts change the best route: the pricer has to see them.
-        @test optima[1] < optima[3]
+        # The cuts change the best route, and so does the memory: the pricer has to see them.
+        @test optima[1] < optima[2] < optima[3]
     end
 
     @testset "$n customers" for (n, fleet, optimum) in [(12, 2, 416), (16, 3, 509)]
@@ -196,13 +224,15 @@ end
         @test output.incumbent.obj_value ≈ optimum atol = 1e-6
         @test output.root_lp_value < optimum - 1
         # They close the gap.
-        output, _, totals = solve_cvrp(
-            inst; capacity_cuts = false, kpath_cuts = false, subset_row_cuts = true
-        )
-        @test output.status == Vertigo.OPTIMAL
-        @test output.incumbent.obj_value ≈ optimum atol = 1e-6
-        @test output.root_lp_value ≈ optimum atol = 1e-6
-        @test totals[:subset_row] > 0
+        for limited_memory in (true, false)
+            output, _, totals = solve_cvrp(
+                inst; capacity_cuts = false, kpath_cuts = false, subset_row_cuts = true, limited_memory
+            )
+            @test output.status == Vertigo.OPTIMAL
+            @test output.incumbent.obj_value ≈ optimum atol = 1e-6
+            @test output.root_lp_value ≈ optimum atol = 1e-6
+            @test totals[:subset_row] > 0
+        end
     end
 end
 
@@ -260,7 +290,7 @@ end
     families = cut_families(
         inst, A, arc_vars;
         capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = true,
-        subset_row_cuts = false, subset_row_per_round = 1
+        subset_row_cuts = false, subset_row_per_round = 1, limited_memory = true
     )
     @testset "$(family.name)" for family in families
         @test isempty(family.separator(x, root))

@@ -15,7 +15,6 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <vector>
 
@@ -132,7 +131,7 @@ struct SolverImpl final : AnySolver {
 
 using NgPack = ResourcePack<NgPathResource>;
 
-// With full memory, each subset-row cut takes one bit of every label.
+// A subset-row cut takes one bit of the labels at the vertices of its memory.
 constexpr std::size_t kCutWords = 4;
 using CutData = BasicR1CData<kCutWords>;
 using NgCutPack = ResourcePack<NgPathResource, BasicR1CView<kCutWords>>;
@@ -262,23 +261,24 @@ void* bgs_create(int32_t n_vertices, int32_t source, int32_t sink, int32_t n_arc
 void bgs_destroy(void* s) { delete static_cast<Handle*>(s); }
 
 // Replaces the subset-row cuts that the next solves charge. Cut c is on the vertices
-// vertices[3c], vertices[3c + 1] and vertices[3c + 2], with full memory: a path pays
-// -duals[c] * floor(visits to these vertices / 2). The duals are <= 0.
+// vertices[3c], vertices[3c + 1] and vertices[3c + 2], and its memory is memory[i] for i in
+// [memory_off[c], memory_off[c + 1]). A path pays -duals[c] at each second visit to these
+// vertices, and starts to count again when it visits a vertex out of the memory. The duals
+// are <= 0.
 int bgs_set_subset_row_cuts(void* s, int32_t n_cuts, const int32_t* vertices,
+                            const int32_t* memory_off, const int32_t* memory,
                             const double* duals) {
     auto* h = static_cast<Handle*>(s);
     return guarded([&] {
         if (h->opts.subset_row == 0) {
             throw std::logic_error("the solver was created without subset-row cuts");
         }
-        std::vector<int> everywhere(h->pv.n_vertices);
-        std::iota(everywhere.begin(), everywhere.end(), 0);
         std::vector<R1VertexCut> cuts;
         for (int c = 0; c < n_cuts; ++c) {
             const int32_t* v = vertices + 3 * static_cast<size_t>(c);
             cuts.push_back({.coefficients = {{v[0], 1}, {v[1], 1}, {v[2], 1}},
                             .denominator = 2,
-                            .memory = everywhere,
+                            .memory = {memory + memory_off[c], memory + memory_off[c + 1]},
                             .dual = duals[c]});
         }
         h->cuts.set_cuts(std::span<const R1VertexCut>(cuts), h->pv);

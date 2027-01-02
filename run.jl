@@ -46,7 +46,7 @@ node_strategies(seed::Integer) = [
 # the pricing harder: they wait until no other family finds useful cuts.
 function cut_families(
     inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts, subset_row_cuts,
-    subset_row_per_round
+    subset_row_per_round, limited_memory
 )
     arc_of = Dict(zip(arc_vars, A))
     cvrpsep(name, inequality) = CutFamily(name, CVRPSEPSeparator(
@@ -66,7 +66,7 @@ function cut_families(
     end
     if subset_row_cuts
         push!(families, CutFamily(
-            :subset_row, subset_row_separator(inst);
+            :subset_row, subset_row_separator(inst; limited_memory);
             level = 2, max_cuts_per_round = subset_row_per_round, cut_type = SubsetRow
         ))
     end
@@ -103,7 +103,7 @@ LP bound of the root, and not any value with the same rounding up.
 function solve_cvrp(
     inst::CVRPInstance; strategy = Vertigo.TreeSearch.DualBoundBestFirstStrategy(),
     edge_branching = true, capacity_cuts = true, kpath_cuts = true, more_cvrpsep_cuts = false,
-    subset_row_cuts = false, subset_row_per_round = 30, cut_rounds = 20,
+    subset_row_cuts = false, subset_row_per_round = 30, limited_memory = true, cut_rounds = 20,
     min_gap_improvement = 1e-4,
     node_limit = typemax(Int), time_limit = Inf, integer_objective = nothing,
     rmp_heuristic = true, strong_branching = false, log_level = 0, cg_log_level = 0, pricer_options...
@@ -135,7 +135,7 @@ function solve_cvrp(
         rmp_time_limit = 10.0, max_cut_rounds = cut_rounds, min_gap_improvement,
         cut_families = cut_families(
             inst, A, arc_vars; capacity_cuts, kpath_cuts, more_cvrpsep_cuts, subset_row_cuts,
-            subset_row_per_round
+            subset_row_per_round, limited_memory
         ),
         branching_strategy
     )
@@ -211,6 +211,7 @@ const CLI_OPTIONS = [
     :more_cvrpsep_cuts => (false, "separate framed capacity, strengthened comb and multistar cuts"),
     :subset_row_cuts => (false, "separate subset-row cuts on three customers, which the pricer charges"),
     :subset_row_per_round => (30, "subset-row cuts added per round, the most violated first"),
+    :limited_memory => (true, "give the subset-row cuts a small memory, which makes the pricing easier"),
     :cut_rounds => (20, "cut rounds per node"),
     :edge_branching => (true, "branch on edge flows x_ij + x_ji instead of directed arcs"),
     :strong_branching => (false, "probe the candidates before branching, not the most fractional one"),
@@ -405,6 +406,7 @@ function main(args)
             capacity_cuts = opts[:capacity_cuts], kpath_cuts = opts[:kpath_cuts],
             subset_row_cuts = opts[:subset_row_cuts],
             subset_row_per_round = opts[:subset_row_per_round],
+            limited_memory = opts[:limited_memory],
             more_cvrpsep_cuts = opts[:more_cvrpsep_cuts],
             cut_rounds = opts[:cut_rounds], edge_branching = opts[:edge_branching],
             strong_branching = opts[:strong_branching],
