@@ -110,16 +110,20 @@ function destroy!(s::Solver)
 end
 
 """
-    set_subset_row_cuts!(s, triples, duals)
+    set_subset_row_cuts!(s, triples, memories, duals)
 
 Replace the subset-row cuts that the next calls to `solve!` charge: a path pays `-duals[c]` each
-second time it visits one of the three vertices of `triples[c]`. The duals are at most 0, and
-at most 256 cuts fit in a label.
+second time it visits one of the three vertices of `triples[c]`, and starts to count again when it
+visits a vertex out of `memories[c]`. The duals are at most 0, and at most 256 cuts can have
+the same vertex in their memories.
 """
-function set_subset_row_cuts!(s::Solver, triples, duals)
+function set_subset_row_cuts!(s::Solver, triples, memories, duals)
     vertices = Int32[v - 1 for triple in triples for v in triple]
+    offsets = Int32[0; cumsum(length.(memories))]
+    memory = Int32[v - 1 for vertices in memories for v in vertices]
     status = @ccall LIB.bgs_set_subset_row_cuts(
-        s.ptr::Ptr{Cvoid}, length(triples)::Int32, vertices::Ptr{Int32}, duals::Ptr{Cdouble}
+        s.ptr::Ptr{Cvoid}, length(triples)::Int32, vertices::Ptr{Int32}, offsets::Ptr{Int32},
+        memory::Ptr{Int32}, duals::Ptr{Cdouble}
     )::Cint
     return check(status, "bgs_set_subset_row_cuts")
 end
@@ -208,14 +212,7 @@ function Vertigo.sparse_solution(route::Route)
     return collect(values)
 end
 
-# The number of visits to each vertex.
-function Vertigo.column_repr_for_non_robust_cut(::Type{SubsetRow}, route::Route)
-    visits = zeros(Int, maximum(route.customers))
-    for i in route.customers
-        visits[i] += 1
-    end
-    return visits
-end
+Vertigo.column_repr_for_non_robust_cut(::Type{SubsetRow}, route::Route) = route.customers
 
 # ── Pricing function ──────────────────────────────────────────────────────────
 
@@ -313,7 +310,8 @@ function price_routes(pricer::RoutePricer, query::OracleQuery)
     if pricer.subset_row_cuts
         cuts = Vertigo.active_cuts(query, SubsetRow)
         BGSPPRCC.set_subset_row_cuts!(
-            pricer.solver, [cut.customers for (cut, _) in cuts], Float64[σ for (_, σ) in cuts]
+            pricer.solver, [cut.customers for (cut, _) in cuts],
+            [findall(cut.memory) for (cut, _) in cuts], Float64[σ for (_, σ) in cuts]
         )
     end
 
