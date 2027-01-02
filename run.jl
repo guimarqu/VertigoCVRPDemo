@@ -67,8 +67,7 @@ function cut_families(
     if subset_row_cuts
         push!(families, CutFamily(
             :subset_row, subset_row_separator(inst; limited_memory);
-            level = 2, max_cuts_per_round = subset_row_per_round, cut_type = SubsetRow,
-            reads_columns = true
+            level = 2, max_cuts_per_round = subset_row_per_round, cut_type = SubsetRow
         ))
     end
     return families

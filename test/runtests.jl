@@ -185,7 +185,7 @@ end
         # Each pair of 2, 3, 4 at 1/2: the activity of the cut on them is 3/2.
         columns = [([2, 3], 0.5), ([3, 4], 0.5), ([2, 6, 4], 0.5), ([5, 7], 1.0)]
         for (limited_memory, M) in [(true, [2, 3, 4, 6]), (false, 1:7)]
-            cut = only(subset_row_separator(inst; limited_memory)(Dict(), root, columns)).cut
+            cut = only(subset_row_separator(inst; limited_memory)(columns, root)).cut
             @test cut.customers == (2, 3, 4)
             @test findall(cut.memory) == M
         end

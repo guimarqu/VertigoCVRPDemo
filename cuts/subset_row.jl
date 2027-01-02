@@ -33,6 +33,10 @@ function Vertigo.non_robust_cut_coefficient(cut::SubsetRow, route)
     return coefficient
 end
 
+# Routes that visit a customer twice can use the same arcs in another order, which changes the
+# coefficient.
+Vertigo.is_same_column(::Type{SubsetRow}, route, other) = route == other
+
 """
     subset_row_separator(inst; limited_memory) -> separator
 
@@ -43,7 +47,7 @@ with every customer in it.
 function subset_row_separator(inst::CVRPInstance; limited_memory)
     C = customers(inst)
     triples = [(i, j, k) for i in C for j in C for k in C if i < j < k]
-    return function (_values, _node, columns)
+    return function (columns, _node)
         visits = zeros(Int, length(columns), length(inst.demand))
         for (r, (route, _)) in enumerate(columns), i in route
             visits[r, i] += 1
